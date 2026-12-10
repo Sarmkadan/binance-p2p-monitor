@@ -1,8 +1,10 @@
 #nullable enable
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using BinanceP2pMonitor.Exceptions;
 using Microsoft.Extensions.Logging;
 
@@ -25,6 +27,7 @@ public class WebSocketService : IWebSocketService, IDisposable
     private const int BackoffBase = 2;
     private const int DefaultFiatCodeLength = 3;
     private static readonly TimeSpan ReceiveLoopShutdownTimeout = TimeSpan.FromSeconds(2);
+    private static readonly JsonSerializerOptions TickerJsonOptions = new() { NumberHandling = JsonNumberHandling.AllowReadingFromString };
 
     private readonly ILogger<WebSocketService> _logger;
     private ClientWebSocket? _webSocket;
@@ -352,39 +355,113 @@ public class WebSocketService : IWebSocketService, IDisposable
     {
         try
         {
-            var message = JsonSerializer.Deserialize<BinanceTickerMessage>(json);
+            if (TryParseTicker(json, out var eventArgs))
+            {
+                OnPriceUpdateRaised(eventArgs);
+                return;
+            }
 
-            if (message == null || string.IsNullOrWhiteSpace(message.s))
+            LogNonTickerMessage(json);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error processing WebSocket message: {Message}", json);
+        }
+    }
+
+    /// <summary>
+    /// Parses a Binance <c>@ticker</c> stream frame into price update arguments.
+    /// Prices may be JSON strings (<c>"b":"600.10"</c>) or JSON numbers.
+    /// </summary>
+    /// <param name="json">Raw text frame received from the socket.</param>
+    /// <param name="args">Populated with asset, fiat, bid/ask and UTC event time when the method returns <c>true</c>; otherwise <c>null</c>.</param>
+    /// <returns>
+    /// <c>true</c> when the frame is a ticker with a symbol, bid and ask greater than zero and a positive event time;
+    /// <c>false</c> for acknowledgements, error replies, invalid JSON, or tickers that fail these checks.
+    /// </returns>
+    public bool TryParseTicker(string json, [NotNullWhen(true)] out PriceUpdateEventArgs? args)
+    {
+        args = null;
+
+        BinanceTickerMessage? message;
+        try
+        {
+            message = JsonSerializer.Deserialize<BinanceTickerMessage>(json, TickerJsonOptions);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (message == null || string.IsNullOrWhiteSpace(message.s))
+            return false;
+
+        if (message.b <= 0 || message.a <= 0 || message.E <= 0)
+            return false;
+
+        // Extract Asset and Fiat from the symbol
+        var parsedPair = ParsePairKey(message.s);
+        if (!parsedPair.HasValue)
+            return false;
+
+        var (asset, fiat) = parsedPair.Value;
+
+        args = new PriceUpdateEventArgs
+        {
+            Asset = asset,
+            Fiat = fiat,
+            BuyPrice = message.b,
+            SellPrice = message.a,
+            UpdateTime = DateTimeOffset.FromUnixTimeMilliseconds(message.E).UtcDateTime
+        };
+        return true;
+    }
+
+    /// <summary>
+    /// Logs a frame that is not a usable ticker: server errors as warnings, subscription acknowledgements
+    /// at debug level, and anything else as a malformed message.
+    /// </summary>
+    private void LogNonTickerMessage(string json)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogError(ex, "Error parsing WebSocket JSON message: {Message}", json);
+            return;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
                 _logger.LogWarning("Received malformed WebSocket message: {Message}", json);
                 return;
             }
 
-            // Extract Asset and Fiat from the symbol
-            var parsedPair = ParsePairKey(message.s);
-            if (!parsedPair.HasValue)
-                return;
-
-            var (asset, fiat) = parsedPair.Value;
-
-            var eventArgs = new PriceUpdateEventArgs
+            if (root.TryGetProperty("error", out var error))
             {
-                Asset = asset,
-                Fiat = fiat,
-                BuyPrice = message.b,
-                SellPrice = message.a,
-                UpdateTime = DateTimeOffset.FromUnixTimeMilliseconds(message.E).UtcDateTime
-            };
+                var code = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out var codeElement)
+                    ? codeElement.ToString()
+                    : "unknown";
+                var description = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("msg", out var msgElement)
+                    ? msgElement.ToString()
+                    : string.Empty;
+                _logger.LogWarning("WebSocket server returned error {Code}: {Description}", code, description);
+                return;
+            }
 
-            OnPriceUpdateRaised(eventArgs);
-        }
-        catch (JsonException ex)
-        {
-            _logger.LogError(ex, "Error parsing WebSocket JSON message: {Message}", json);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error processing WebSocket message: {Message}", json);
+            if (root.TryGetProperty("result", out _) || root.TryGetProperty("id", out _))
+            {
+                _logger.LogDebug("Received WebSocket acknowledgement");
+                return;
+            }
+
+            _logger.LogWarning("Received malformed WebSocket message: {Message}", json);
         }
     }
 
