@@ -95,6 +95,40 @@ public class PriceAlert
     }
 
     /// <summary>
+    /// Determines if this alert should trigger based on current price change, evaluating all gating conditions.
+    /// This is a pure function with no side effects, suitable for unit testing.
+    /// </summary>
+    /// <param name="currentChange">The current price change or spread percentage to evaluate.</param>
+    /// <param name="nowUtc">The current UTC time to use for cooldown evaluation.</param>
+    /// <param name="cooldownMinutes">The cooldown period in minutes (default 5).</param>
+    /// <returns>
+    /// <c>true</c> if the alert is enabled, not in cooldown, armed (hysteresis satisfied), and the trigger condition is met;
+    /// otherwise, <c>false</c>.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="cooldownMinutes"/> is negative.</exception>
+    public bool ShouldTrigger(decimal currentChange, DateTime nowUtc, int cooldownMinutes = 5)
+    {
+        if (cooldownMinutes < 0)
+            throw new ArgumentOutOfRangeException(nameof(cooldownMinutes), "Cooldown minutes cannot be negative.");
+
+        if (!IsEnabled)
+            return false;
+
+        if (LastTriggeredAt is not null)
+        {
+            var lastTrigger = DateTime.FromBinary(LastTriggeredAt.Value);
+            var elapsed = nowUtc - lastTrigger;
+            if (elapsed.TotalMinutes < cooldownMinutes)
+                return false;
+        }
+
+        if (!IsArmed)
+            return false;
+
+        return ShouldTrigger(currentChange);
+    }
+
+    /// <summary>
     /// Updates the last triggered timestamp and increments counter
     /// </summary>
     public void RecordTrigger()
