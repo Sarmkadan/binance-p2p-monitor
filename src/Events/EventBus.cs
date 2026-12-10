@@ -4,7 +4,7 @@ namespace BinanceP2pMonitor.Events;
 /// <summary>
 /// In-memory event bus implementation with pub-sub pattern
 /// </summary>
-public class EventBus : IEventBus
+public class EventBus : IEventBus, IDisposable
 {
     private readonly Dictionary<Type, List<Delegate>> _subscribers = new();
     private readonly ReaderWriterLockSlim _lock = new();
@@ -20,14 +20,16 @@ public class EventBus : IEventBus
     }
 
     /// <summary>
-    /// Publishes an event to all handlers currently subscribed to <typeparamref name="TEvent"/>
-    /// and waits for all of them to complete
+    /// Publishes an event to all handlers subscribed to <typeparamref name="TEvent"/> at the time of the call.
+    /// Handlers run concurrently and each is awaited in isolation: a handler that throws, synchronously or
+    /// after an await, is logged with the event type and id and does not affect other handlers or the caller.
     /// </summary>
     /// <typeparam name="TEvent">Type of the event being published</typeparam>
     /// <param name="event">Event to publish</param>
     /// <param name="ct">Cancellation token passed to every handler</param>
     /// <returns>A task that completes when all handlers have completed</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="event"/> is null</exception>
+    /// <exception cref="OperationCanceledException">Thrown when a handler is cancelled by <paramref name="ct"/></exception>
     public async Task PublishAsync<TEvent>(TEvent @event, CancellationToken ct = default) where TEvent : IEvent
     {
         if (@event is null)
@@ -55,20 +57,32 @@ public class EventBus : IEventBus
 
         _logger.LogInformation("Publishing event: {EventType} ({EventId})", @event.EventType, @event.EventId);
 
-        var tasks = new List<Task>();
+        var tasks = new List<Task>(handlersSnapshot.Count);
         foreach (var handler in handlersSnapshot.Cast<Func<TEvent, CancellationToken, Task>>())
         {
-            try
-            {
-                tasks.Add(handler(@event, ct));
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error executing event handler for {EventType}", eventType.Name);
-            }
+            tasks.Add(InvokeHandlerAsync(handler, @event, ct));
         }
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Awaits a single handler, logging any failure it raises. Only cancellation of <paramref name="ct"/> escapes.
+    /// </summary>
+    private async Task InvokeHandlerAsync<TEvent>(Func<TEvent, CancellationToken, Task> handler, TEvent @event, CancellationToken ct) where TEvent : IEvent
+    {
+        try
+        {
+            await handler(@event, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Event handler failed for {EventType} ({EventId})", @event.EventType, @event.EventId);
+        }
     }
 
     /// <summary>
@@ -91,7 +105,9 @@ public class EventBus : IEventBus
     }
 
     /// <summary>
-    /// Registers a handler for events of type <typeparamref name="TEvent"/>
+    /// Registers a handler for events of type <typeparamref name="TEvent"/>.
+    /// Subscribing a handler that is already registered for the type is ignored, so it is invoked once per publish.
+    /// Handlers are compared by delegate equality (same target and method).
     /// </summary>
     /// <typeparam name="TEvent">Type of the event to handle</typeparam>
     /// <param name="handler">Handler invoked for each published event of this type</param>
@@ -104,10 +120,19 @@ public class EventBus : IEventBus
         _lock.EnterWriteLock();
         try
         {
-            if (!_subscribers.ContainsKey(eventType))
-                _subscribers[eventType] = new List<Delegate>();
+            if (!_subscribers.TryGetValue(eventType, out var handlers))
+            {
+                handlers = new List<Delegate>();
+                _subscribers[eventType] = handlers;
+            }
 
-            _subscribers[eventType].Add(handler);
+            if (handlers.Contains(handler))
+            {
+                _logger.LogDebug("Handler already subscribed to event type: {EventType}; ignoring duplicate", eventType.Name);
+                return;
+            }
+
+            handlers.Add(handler);
             _logger.LogDebug("Subscribed to event type: {EventType}", eventType.Name);
         }
         finally
@@ -143,5 +168,15 @@ public class EventBus : IEventBus
         {
             _lock.ExitWriteLock();
         }
+    }
+
+    /// <summary>
+    /// Releases the lock used to guard the subscriber registry. Subsequent calls to
+    /// <see cref="Subscribe{TEvent}"/>, <see cref="Unsubscribe{TEvent}"/> or <see cref="PublishAsync{TEvent}"/>
+    /// throw <see cref="ObjectDisposedException"/>.
+    /// </summary>
+    public void Dispose()
+    {
+        _lock.Dispose();
     }
 }
