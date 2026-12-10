@@ -242,8 +242,11 @@ public class AlertService : IAlertService
                 throw new ArgumentException("Message cannot be empty");
 
             // For per-user alerts, ensure _telegramNotificationClient.SendMessageAsync accepts and uses the chatId.
-            await _telegramNotificationClient.SendMessageAsync(telegramChatId, message).ConfigureAwait(false);
-            _logger.LogInformation("Notification sent to {ChatId}: {Message}", telegramChatId, message);
+            var sent = await _telegramNotificationClient.SendMessageAsync(telegramChatId, message).ConfigureAwait(false);
+            if (sent)
+                _logger.LogInformation("Notification sent to {ChatId}: {Message}", telegramChatId, message);
+            else
+                _logger.LogWarning("Notification not delivered to {ChatId}", telegramChatId);
         }
         catch (Exception ex)
         {
@@ -280,7 +283,7 @@ public class AlertService : IAlertService
             if (alert is null)
                 throw new ResourceNotFoundException($"Alert {alertId} not found");
 
-            var testMessage = $"Test notification for {alert.GetDescription()}";
+            var testMessage = $"Test notification for {TelegramNotificationClient.EscapeHtml(alert.GetDescription())}";
             await SendNotificationAsync(alert.User?.TelegramChatId ?? 0, testMessage).ConfigureAwait(false);
 
             _logger.LogInformation("Alert test sent for alert {AlertId}", alertId);
