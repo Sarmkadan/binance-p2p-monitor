@@ -38,27 +38,27 @@ public static class NotificationExceptionExtensions
 
     /// <summary>
     /// Determines if the notification exception is transient (e.g. can be retried).
-    /// Notification delivery failures are considered transient with a cap.
+    /// Uses the exception's <see cref="BinanceP2pException.IsTransient"/> property.
     /// </summary>
     /// <param name="exception">The notification exception.</param>
-    /// <returns><c>true</c> as all notification exceptions are transient.</returns>
+    /// <returns><c>true</c> if the exception is transient; otherwise, <c>false</c>.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="exception"/> is null.</exception>
     public static bool IsTransient(this NotificationException exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return true;
+        return exception.IsTransient;
     }
 
     /// <summary>
     /// Determines if the notification exception is fatal (should not be retried).
-    /// Notification delivery failures are transient, not fatal.
+    /// Uses the exception's <see cref="BinanceP2pException.IsTransient"/> property (fatal = !IsTransient).
     /// </summary>
     /// <param name="exception">The notification exception.</param>
-    /// <returns><c>false</c> as notification exceptions are not fatal.</returns>
+    /// <returns><c>true</c> if the exception is fatal; otherwise, <c>false</c>.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="exception"/> is null.</exception>
     public static bool IsFatal(this NotificationException exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return false;
+        return !exception.IsTransient;
     }
 }
