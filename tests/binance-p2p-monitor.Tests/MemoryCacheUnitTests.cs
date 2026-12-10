@@ -474,7 +474,149 @@ public class MemoryCacheUnitTests
 
         // Assert
         result.Should().BeNull();
-        (await _cache.ExistsAsync(key)).Should().BeFalse();
+        (await _cache.ExistsAsync(key)).Should().BeTrue(); // null is stored and counts as present
+    }
+
+    /// <summary>
+    /// Verifies that GetOrCreateAsync calls the factory once for a missing int key and caches the result.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAsync_ShouldCallFactoryOnce_AndCacheResult_ForValueTypeInt()
+    {
+        // Arrange
+        const string key = "int_factory_key";
+        var factoryCallCount = 0;
+        async Task<int> factory(CancellationToken ct)
+        {
+            factoryCallCount++;
+            await Task.Yield();
+            return 42;
+        }
+
+        // Act
+        var result = await _cache.GetOrCreateAsync(key, factory);
+        var second = await _cache.GetOrCreateAsync(key, factory);
+
+        // Assert
+        result.Should().Be(42);
+        second.Should().Be(42);
+        factoryCallCount.Should().Be(1);
+        (await _cache.GetAsync<int>(key)).Should().Be(42);
+    }
+
+    /// <summary>
+    /// Verifies that GetOrCreateAsync calls the factory once for a missing decimal key and caches the result.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAsync_ShouldCallFactoryOnce_AndCacheResult_ForValueTypeDecimal()
+    {
+        // Arrange
+        const string key = "decimal_factory_key";
+        var factoryCallCount = 0;
+        async Task<decimal> factory(CancellationToken ct)
+        {
+            factoryCallCount++;
+            await Task.Yield();
+            return 12.5m;
+        }
+
+        // Act
+        var result = await _cache.GetOrCreateAsync(key, factory);
+        var second = await _cache.GetOrCreateAsync(key, factory);
+
+        // Assert
+        result.Should().Be(12.5m);
+        second.Should().Be(12.5m);
+        factoryCallCount.Should().Be(1);
+        (await _cache.GetAsync<decimal>(key)).Should().Be(12.5m);
+    }
+
+    /// <summary>
+    /// Verifies that a cached default value (0) is returned without invoking the factory.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAsync_ShouldReturnCachedZero_WithoutCallingFactory()
+    {
+        // Arrange
+        const string key = "zero_key";
+        await _cache.SetAsync(key, 0);
+
+        var factoryCallCount = 0;
+        async Task<int> factory(CancellationToken ct)
+        {
+            factoryCallCount++;
+            await Task.Yield();
+            return 99;
+        }
+
+        // Act
+        var result = await _cache.GetOrCreateAsync(key, factory);
+
+        // Assert
+        result.Should().Be(0);
+        factoryCallCount.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Verifies that ExistsAsync reports true for a key whose stored value is null.
+    /// </summary>
+    [Fact]
+    public async Task ExistsAsync_ShouldReturnTrue_AfterStoringNull()
+    {
+        // Arrange
+        const string key = "stored_null_key";
+        await _cache.SetAsync<string?>(key, null);
+
+        // Act
+        var result = await _cache.ExistsAsync(key);
+
+        // Assert
+        result.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that 20 concurrent GetOrCreateAsync calls for the same missing key run the factory exactly once.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAsync_ShouldRunFactoryOnce_UnderConcurrentCallers()
+    {
+        // Arrange
+        const string key = "concurrent_key";
+        var factoryCallCount = 0;
+        async Task<int> factory(CancellationToken ct)
+        {
+            Interlocked.Increment(ref factoryCallCount);
+            await Task.Delay(50, ct); // keep the factory running so other callers overlap with it
+            return 7;
+        }
+
+        // Act
+        var results = await Task.WhenAll(
+            Enumerable.Range(0, 20).Select(_ => _cache.GetOrCreateAsync(key, factory)));
+
+        // Assert
+        results.Should().HaveCount(20).And.OnlyContain(r => r == 7);
+        factoryCallCount.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Verifies that an expired entry is replaced by the factory result and the new value is not removed afterwards.
+    /// </summary>
+    [Fact]
+    public async Task GetOrCreateAsync_ShouldReplaceExpiredEntry_AndKeepNewValue()
+    {
+        // Arrange
+        const string key = "expired_replace_key";
+        await _cache.SetAsync(key, "old", TimeSpan.FromMilliseconds(20));
+        await Task.Delay(60); // let the old entry expire
+
+        // Act
+        var result = await _cache.GetOrCreateAsync(key, _ => Task.FromResult("new"));
+
+        // Assert
+        result.Should().Be("new");
+        (await _cache.GetAsync<string>(key)).Should().Be("new");
+        (await _cache.ExistsAsync(key)).Should().BeTrue();
     }
 
     #endregion
