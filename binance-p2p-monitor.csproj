@@ -39,6 +39,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="binance-p2p-monitor.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
     <Compile Remove="examples\**\*.cs" />
     <Compile Remove="benchmarks\**\*.cs" />

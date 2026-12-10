@@ -5,7 +5,7 @@ using BinanceP2pMonitor.Repositories;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System.Text.Json;
+using System.Globalization;
 
 namespace BinanceP2pMonitor.Services;
 
@@ -49,7 +49,7 @@ public class DailySummaryService : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            var delay = GetDelayUntilNextRun(_settings.DailySummaryHourUtc);
+            var delay = GetDelayUntilNextRun(_settings.DailySummaryHourUtc, DateTime.UtcNow);
             _logger.LogDebug("Next daily summary in {Delay}", delay);
 
             try
@@ -74,19 +74,14 @@ public class DailySummaryService : BackgroundService
         _logger.LogInformation("Daily summary service stopped");
     }
 
-    private async Task SendDailySummaryAsync(CancellationToken ct)
+    internal async Task SendDailySummaryAsync(CancellationToken ct)
     {
         using var scope = _serviceProvider.CreateScope();
         var historyRepository = scope.ServiceProvider.GetRequiredService<IHistoryRepository>();
         var priceRepository = scope.ServiceProvider.GetRequiredService<IPriceRepository>();
-        var telegram = scope.ServiceProvider.GetRequiredService<TelegramNotificationClient>();
+        var telegram = scope.ServiceProvider.GetRequiredService<ITelegramNotificationClient>();
 
-        var lines = new System.Text.StringBuilder();
-        lines.AppendLine("<b>📊 Daily Price Summary</b>");
-        lines.AppendLine($"<i>{DateTime.UtcNow:yyyy-MM-dd} · 24 h window · UTC</i>");
-        lines.AppendLine();
-
-        bool hasData = false;
+        var pairs = new List<PairSummary>();
 
         foreach (var asset in _settings.MonitoredAssets)
         {
@@ -94,6 +89,7 @@ public class DailySummaryService : BackgroundService
             {
                 try
                 {
+                    // Repository returns rows ordered by RecordedAt DESC, so history[0] is the newest record.
                     var history = (await historyRepository
                         .GetHistoryByAssetAndFiatAsync(asset, fiat, 24)
                         .ConfigureAwait(false)).ToList();
@@ -101,27 +97,22 @@ public class DailySummaryService : BackgroundService
                     if (history.Count == 0)
                         continue;
 
-                    hasData = true;
-
-                    var buyPrices = history.Select(h => h.BuyPrice).ToList();
-                    var sellPrices = history.Select(h => h.SellPrice).ToList();
-                    var allPrices = buyPrices.Concat(sellPrices).ToList();
-
-                    var minPrice = allPrices.Min();
-                    var maxPrice = allPrices.Max();
-                    var avgPrice = allPrices.Average();
+                    var allPrices = history.Select(h => h.BuyPrice)
+                        .Concat(history.Select(h => h.SellPrice))
+                        .ToList();
 
                     var latest = await priceRepository
                         .GetLatestByAssetAndFiatAsync(asset, fiat)
                         .ConfigureAwait(false);
 
-                    var currentBuy = latest?.BuyPrice ?? buyPrices.Last();
-                    var currentSell = latest?.SellPrice ?? sellPrices.Last();
-
-                    lines.AppendLine($"<b>{asset}/{fiat}</b>");
-                    lines.AppendLine($"  Min: {minPrice:F2}  Max: {maxPrice:F2}  Avg: {avgPrice:F2}");
-                    lines.AppendLine($"  Current — Buy: {currentBuy:F2}  Sell: {currentSell:F2}");
-                    lines.AppendLine();
+                    pairs.Add(new PairSummary(
+                        asset,
+                        fiat,
+                        allPrices.Min(),
+                        allPrices.Max(),
+                        allPrices.Average(),
+                        latest?.BuyPrice ?? history[0].BuyPrice,
+                        latest?.SellPrice ?? history[0].SellPrice));
                 }
                 catch (Exception ex)
                 {
@@ -130,13 +121,11 @@ public class DailySummaryService : BackgroundService
             }
         }
 
-        if (!hasData)
+        if (pairs.Count == 0)
         {
             _logger.LogInformation("No price history available for daily summary — skipping Telegram message");
             return;
         }
-
-        var message = lines.ToString();
 
         if (!long.TryParse(_settings.TelegramAdminChatId, out var chatId))
         {
@@ -144,69 +133,74 @@ public class DailySummaryService : BackgroundService
             return;
         }
 
-        await telegram.SendMessageAsync(chatId, message, ct).ConfigureAwait(false);
-        _logger.LogInformation("Daily price summary sent");
+        var sent = await telegram.SendMessageAsync(chatId, BuildMessage(pairs), ct).ConfigureAwait(false);
 
-        // Produce daily summary as JSON string
-        var json = ProduceDailySummaryJson();
-        Console.WriteLine(json);
-    }
-
-    private string ProduceDailySummaryJson()
-    {
-        var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-        var dailySummary = new DailySummary
-        {
-            Date = DateTime.UtcNow.ToString("yyyy-MM-dd"),
-            Window = "24h",
-            Timezone = "UTC",
-            Assets = _settings.MonitoredAssets.Select(a => new Asset
-            {
-                Symbol = a,
-                Fiat = _settings.MonitoredFiats.Select(f => new Fiat
-                {
-                    Symbol = f,
-                    BuyPrice = 0,
-                    SellPrice = 0
-                }).ToList()
-            }).ToList()
-        };
-
-        return JsonSerializer.Serialize(dailySummary, jsonOptions);
+        if (sent)
+            _logger.LogInformation("Daily price summary sent");
+        else
+            _logger.LogWarning("Daily price summary was not delivered: Telegram send returned false");
     }
 
     /// <summary>
-    /// Returns the <see cref="TimeSpan"/> to wait until the next occurrence of <paramref name="targetHour"/> UTC.
+    /// Builds the HTML message body for the daily summary from the collected per-pair statistics.
+    /// Prices are rendered with two decimals using <see cref="CultureInfo.InvariantCulture"/>, so the
+    /// output does not depend on the host's current culture. The date header is the current UTC date.
     /// </summary>
-    private static TimeSpan GetDelayUntilNextRun(int targetHour)
+    /// <param name="pairs">The statistics for each asset/fiat pair that had history data.</param>
+    /// <returns>The message text; contains only the header when <paramref name="pairs"/> is empty.</returns>
+    internal static string BuildMessage(IReadOnlyList<PairSummary> pairs)
     {
-        var now = DateTime.UtcNow;
-        var next = new DateTime(now.Year, now.Month, now.Day, targetHour, 0, 0, DateTimeKind.Utc);
+        var lines = new System.Text.StringBuilder();
+        lines.AppendLine("<b>📊 Daily Price Summary</b>");
+        lines.AppendLine(FormattableString.Invariant($"<i>{DateTime.UtcNow:yyyy-MM-dd} · 24 h window · UTC</i>"));
+        lines.AppendLine();
 
-        if (next <= now)
+        foreach (var pair in pairs)
+        {
+            lines.AppendLine(FormattableString.Invariant($"<b>{pair.Asset}/{pair.Fiat}</b>"));
+            lines.AppendLine(FormattableString.Invariant(
+                $"  Min: {pair.MinPrice:F2}  Max: {pair.MaxPrice:F2}  Avg: {pair.AvgPrice:F2}"));
+            lines.AppendLine(FormattableString.Invariant(
+                $"  Current — Buy: {pair.CurrentBuy:F2}  Sell: {pair.CurrentSell:F2}"));
+            lines.AppendLine();
+        }
+
+        return lines.ToString();
+    }
+
+    /// <summary>
+    /// Returns the <see cref="TimeSpan"/> to wait from <paramref name="nowUtc"/> until the next occurrence of <paramref name="targetHour"/> UTC.
+    /// If <paramref name="nowUtc"/> is exactly at <paramref name="targetHour"/>:00:00, the result is 24 hours, not zero.
+    /// </summary>
+    /// <param name="targetHour">Hour of the day in UTC, 0–23.</param>
+    /// <param name="nowUtc">The current time in UTC.</param>
+    /// <returns>A positive span no longer than 24 hours.</returns>
+    internal static TimeSpan GetDelayUntilNextRun(int targetHour, DateTime nowUtc)
+    {
+        var next = new DateTime(nowUtc.Year, nowUtc.Month, nowUtc.Day, targetHour, 0, 0, DateTimeKind.Utc);
+
+        if (next <= nowUtc)
             next = next.AddDays(1);
 
-        return next - now;
+        return next - nowUtc;
     }
-}
 
-public class DailySummary
-{
-    public string Date { get; set; }
-    public string Window { get; set; }
-    public string Timezone { get; set; }
-    public List<Asset> Assets { get; set; }
-}
-
-public class Asset
-{
-    public string Symbol { get; set; }
-    public List<Fiat> Fiat { get; set; }
-}
-
-public class Fiat
-{
-    public string Symbol { get; set; }
-    public decimal BuyPrice { get; set; }
-    public decimal SellPrice { get; set; }
+    /// <summary>
+    /// Statistics for one asset/fiat pair over the 24 h window. Prices are in fiat per unit of asset.
+    /// </summary>
+    /// <param name="Asset">The asset symbol, e.g. <c>USDT</c>.</param>
+    /// <param name="Fiat">The fiat symbol, e.g. <c>RUB</c>.</param>
+    /// <param name="MinPrice">Lowest buy or sell price in the window.</param>
+    /// <param name="MaxPrice">Highest buy or sell price in the window.</param>
+    /// <param name="AvgPrice">Mean of all buy and sell prices in the window.</param>
+    /// <param name="CurrentBuy">Latest buy price, or the newest history record's buy price when no latest price exists.</param>
+    /// <param name="CurrentSell">Latest sell price, or the newest history record's sell price when no latest price exists.</param>
+    internal sealed record PairSummary(
+        string Asset,
+        string Fiat,
+        decimal MinPrice,
+        decimal MaxPrice,
+        decimal AvgPrice,
+        decimal CurrentBuy,
+        decimal CurrentSell);
 }
