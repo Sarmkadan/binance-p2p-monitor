@@ -201,4 +201,27 @@ public class PriceHistoryService : IPriceHistoryService
             throw;
         }
     }
+
+    /// <summary>
+    /// Gets price history for a trading pair within a specified date range
+    /// </summary>
+    public async Task<IEnumerable<PriceHistory>> GetHistoryByDateRangeAsync(string asset, string fiat, DateTime from, DateTime to)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(asset))
+                throw new ArgumentValidationException("Asset cannot be null or empty", "asset", "Asset is required");
+            if (string.IsNullOrWhiteSpace(fiat))
+                throw new ArgumentValidationException("Fiat cannot be null or empty", "fiat", "Fiat is required");
+            if (from >= to)
+                throw new ArgumentValidationException("From date must be earlier than to date", "from", "From date must be earlier than to date");
+
+            return await _historyRepository.GetHistoryByDateRangeAsync(asset, fiat, from, to).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not BinanceP2pException)
+        {
+            _logger.LogError(ex, "Error retrieving price history by date range for {Asset}/{Fiat}", asset, fiat);
+            throw new DataAccessException("Failed to retrieve price history by date range", ex);
+        }
+    }
 }

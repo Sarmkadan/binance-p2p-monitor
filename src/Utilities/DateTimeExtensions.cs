@@ -159,4 +159,75 @@ public static class DateTimeExtensions
         var nextMonth = dateTime.AddMonths(1);
         return new DateTime(nextMonth.Year, nextMonth.Month, 1).AddDays(-1).EndOfDay();
     }
+
+    /// <summary>
+    /// Parses a relative time string (e.g., "24h", "7d", "30m", "1y") to a DateTime offset from now.
+    /// </summary>
+    /// <param name="relativeTime">The relative time string to parse (e.g., "24h", "7d", "30m", "1y").</param>
+    /// <returns>A DateTime representing the parsed time offset from UTC now.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="relativeTime"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="relativeTime"/> is empty, whitespace, or has an invalid format.</exception>
+    /// <exception cref="FormatException"><paramref name="relativeTime"/> contains an invalid number or unsupported unit.</exception>
+    public static DateTime ParseRelativeTimeString(this string relativeTime)
+    {
+        ArgumentNullException.ThrowIfNull(relativeTime);
+
+        if (string.IsNullOrWhiteSpace(relativeTime))
+        {
+            throw new ArgumentException("Relative time string cannot be empty or whitespace", nameof(relativeTime));
+        }
+
+        var trimmed = relativeTime.Trim().ToLowerInvariant();
+
+        // Try to parse as ISO 8601 date first
+        if (DateTime.TryParse(trimmed, null, System.Globalization.DateTimeStyles.RoundtripKind, out var parsedDate))
+        {
+            return parsedDate.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(parsedDate, DateTimeKind.Utc) : parsedDate.ToUniversalTime();
+        }
+
+        // Parse relative format: number + unit (s, m, h, d, w, y)
+        if (trimmed.Length < 2)
+        {
+            throw new FormatException($"Invalid relative time format: '{relativeTime}'. Expected format: number followed by unit (s, m, h, d, w, y).");
+        }
+
+        var unit = trimmed[^1];
+        var numberPart = trimmed[..^1];
+
+        if (!long.TryParse(numberPart, out var value) || value <= 0)
+        {
+            throw new FormatException($"Invalid relative time format: '{relativeTime}'. Number must be a positive integer.");
+        }
+
+        return unit switch
+        {
+            's' => DateTime.UtcNow.AddSeconds(-value),
+            'm' => DateTime.UtcNow.AddMinutes(-value),
+            'h' => DateTime.UtcNow.AddHours(-value),
+            'd' => DateTime.UtcNow.AddDays(-value),
+            'w' => DateTime.UtcNow.AddDays(-value * 7),
+            'y' => DateTime.UtcNow.AddYears(-(int)value),
+            _ => throw new FormatException($"Unsupported time unit: '{unit}'. Supported units: s (seconds), m (minutes), h (hours), d (days), w (weeks), y (years).")
+        };
+    }
+
+    /// <summary>
+    /// Tries to parse a relative time string (e.g., "24h", "7d", "30m", "1y") to a DateTime offset from now.
+    /// </summary>
+    /// <param name="relativeTime">The relative time string to parse.</param>
+    /// <param name="result">The parsed DateTime if successful; otherwise, DateTime.MinValue.</param>
+    /// <returns>True if parsing succeeded; otherwise, false.</returns>
+    public static bool TryParseRelativeTimeString(string relativeTime, out DateTime result)
+    {
+        try
+        {
+            result = ParseRelativeTimeString(relativeTime);
+            return true;
+        }
+        catch
+        {
+            result = DateTime.MinValue;
+            return false;
+        }
+    }
 }

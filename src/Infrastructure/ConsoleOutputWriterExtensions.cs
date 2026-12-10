@@ -1,5 +1,7 @@
 #nullable enable
 
+using BinanceP2pMonitor.Formatters;
+
 namespace BinanceP2pMonitor.Infrastructure;
 
 /// <summary>
@@ -204,5 +206,54 @@ public static class ConsoleOutputWriterExtensions
             : $"[{bar}] {current}/{total} ({percentage}%)";
 
         writer.WriteInfo(message);
+    }
+
+    /// <summary>
+    /// Writes a collection of objects as CSV to the console.
+    /// </summary>
+    /// <param name="writer">The <see cref="ConsoleOutputWriter"/> instance.</param>
+    /// <param name="data">The collection of objects to write as CSV.</param>
+    /// <param name="headers">Optional custom headers. If not provided, uses property names of the first object.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="writer"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="data"/> is <see langword="null"/>.</exception>
+    public static void WriteCsv(this ConsoleOutputWriter writer, IEnumerable<object> data, IEnumerable<string>? headers = null)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(data);
+
+        var list = data.ToList();
+        if (!list.Any())
+        {
+            writer.WriteInfo("(no data)");
+            return;
+        }
+
+        var formatter = new CsvOutputFormatter();
+        var csvOutput = headers is not null
+            ? formatter.Format(list, headers)
+            : formatter.Format(list);
+
+        writer.WriteRaw(csvOutput);
+    }
+
+    /// <summary>
+    /// Writes a single object as CSV to the console.
+    /// </summary>
+    /// <param name="writer">The <see cref="ConsoleOutputWriter"/> instance.</param>
+    /// <param name="data">The object to write as CSV.</param>
+    /// <param name="headers">Optional custom headers. If not provided, uses property names of the object.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="writer"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="data"/> is <see langword="null"/>.</exception>
+    public static void WriteCsv(this ConsoleOutputWriter writer, object data, IEnumerable<string>? headers = null)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(data);
+
+        var formatter = new CsvOutputFormatter();
+        var csvOutput = headers is not null
+            ? formatter.Format(new[] { data }, headers)
+            : formatter.Format(data);
+
+        writer.WriteRaw(csvOutput);
     }
 }

@@ -63,4 +63,14 @@ public interface IPriceHistoryService
     /// <param name="hours">The number of hours to analyze (default 24).</param>
     /// <returns>A dictionary containing detailed analysis.</returns>
     Task<Dictionary<string, object>> GetDetailedAnalysisAsync(string asset, string fiat, int hours = 24);
+
+    /// <summary>
+    /// Gets the price history for an asset and fiat pair within a specified date range.
+    /// </summary>
+    /// <param name="asset">The asset symbol.</param>
+    /// <param name="fiat">The fiat currency symbol.</param>
+    /// <param name="from">The start date (inclusive).</param>
+    /// <param name="to">The end date (inclusive).</param>
+    /// <returns>A collection of <see cref="PriceHistory"/> objects.</returns>
+    Task<IEnumerable<PriceHistory>> GetHistoryByDateRangeAsync(string asset, string fiat, DateTime from, DateTime to);
 }
