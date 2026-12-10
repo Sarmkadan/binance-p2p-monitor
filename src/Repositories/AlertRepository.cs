@@ -25,7 +25,8 @@ public class AlertRepository : IAlertRepository
         {
             const string sql = @"
                 SELECT Id, Asset, Fiat, AlertType, Threshold, Condition, IsEnabled,
-                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes
+                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes,
+                       HysteresisThreshold, LastTriggerDirection
                 FROM PriceAlerts WHERE Id = @Id";
 
             return await Task.Run(() =>
@@ -46,7 +47,8 @@ public class AlertRepository : IAlertRepository
         {
             const string sql = @"
                 SELECT Id, Asset, Fiat, AlertType, Threshold, Condition, IsEnabled,
-                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes
+                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes,
+                       HysteresisThreshold, LastTriggerDirection
                 FROM PriceAlerts WHERE IsEnabled = 1";
 
             var alerts = new List<PriceAlert>();
@@ -73,7 +75,8 @@ public class AlertRepository : IAlertRepository
         {
             const string sql = @"
                 SELECT Id, Asset, Fiat, AlertType, Threshold, Condition, IsEnabled,
-                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes
+                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes,
+                       HysteresisThreshold, LastTriggerDirection
                 FROM PriceAlerts WHERE UserId = @UserId ORDER BY CreatedAt DESC";
 
             var alerts = new List<PriceAlert>();
@@ -100,7 +103,8 @@ public class AlertRepository : IAlertRepository
         {
             const string sql = @"
                 SELECT Id, Asset, Fiat, AlertType, Threshold, Condition, IsEnabled,
-                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes
+                       IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes,
+                       HysteresisThreshold, LastTriggerDirection
                 FROM PriceAlerts WHERE Asset = @Asset AND Fiat = @Fiat AND IsEnabled = 1";
 
             var alerts = new List<PriceAlert>();
@@ -132,9 +136,11 @@ public class AlertRepository : IAlertRepository
             const string sql = @"
                 INSERT INTO PriceAlerts
                 (Asset, Fiat, AlertType, Threshold, Condition, IsEnabled,
-                 IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes)
+                 IsMuted, UserId, CreatedAt, UpdatedAt, LastTriggeredAt, TriggerCount, Notes,
+                 HysteresisThreshold, LastTriggerDirection)
                 VALUES (@Asset, @Fiat, @AlertType, @Threshold, @Condition, @IsEnabled,
-                        @IsMuted, @UserId, @CreatedAt, @UpdatedAt, @LastTriggeredAt, @TriggerCount, @Notes);
+                        @IsMuted, @UserId, @CreatedAt, @UpdatedAt, @LastTriggeredAt, @TriggerCount, @Notes,
+                        @HysteresisThreshold, @LastTriggerDirection);
                 SELECT last_insert_rowid();";
 
             var parameters = new Dictionary<string, object>
@@ -151,7 +157,9 @@ public class AlertRepository : IAlertRepository
                 { "UpdatedAt", alert.UpdatedAt },
                 { "LastTriggeredAt", alert.LastTriggeredAt ?? (object)DBNull.Value },
                 { "TriggerCount", alert.TriggerCount },
-                { "Notes", alert.Notes ?? (object)DBNull.Value }
+                { "Notes", alert.Notes ?? (object)DBNull.Value },
+                { "HysteresisThreshold", alert.HysteresisThreshold },
+                { "LastTriggerDirection", (int)alert.LastTriggerDirection }
             };
 
             return await Task.Run(() =>
@@ -178,7 +186,9 @@ public class AlertRepository : IAlertRepository
                 SET Threshold = @Threshold, Condition = @Condition, IsEnabled = @IsEnabled,
                     IsMuted = @IsMuted,
                     UpdatedAt = @UpdatedAt, LastTriggeredAt = @LastTriggeredAt,
-                    TriggerCount = @TriggerCount, Notes = @Notes
+                    TriggerCount = @TriggerCount, Notes = @Notes,
+                    HysteresisThreshold = @HysteresisThreshold,
+                    LastTriggerDirection = @LastTriggerDirection
                 WHERE Id = @Id";
 
             var parameters = new Dictionary<string, object>
@@ -191,7 +201,9 @@ public class AlertRepository : IAlertRepository
                 { "UpdatedAt", alert.UpdatedAt },
                 { "LastTriggeredAt", alert.LastTriggeredAt ?? (object)DBNull.Value },
                 { "TriggerCount", alert.TriggerCount },
-                { "Notes", alert.Notes ?? (object)DBNull.Value }
+                { "Notes", alert.Notes ?? (object)DBNull.Value },
+                { "HysteresisThreshold", alert.HysteresisThreshold },
+                { "LastTriggerDirection", (int)alert.LastTriggerDirection }
             };
 
             return await Task.Run(() => _context.ExecuteCommand(sql, parameters) > 0).ConfigureAwait(false);
@@ -287,7 +299,9 @@ public class AlertRepository : IAlertRepository
             UpdatedAt = reader.GetDateTime(10),
             LastTriggeredAt = reader.IsDBNull(11) ? null : reader.GetInt64(11),
             TriggerCount = reader.GetInt32(12),
-            Notes = reader.IsDBNull(13) ? null : reader.GetString(13)
+            Notes = reader.IsDBNull(13) ? null : reader.GetString(13),
+            HysteresisThreshold = (decimal)reader.GetDouble(14),
+            LastTriggerDirection = (AlertDirection)reader.GetInt32(15)
         };
     }
 }

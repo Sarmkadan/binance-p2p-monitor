@@ -105,7 +105,7 @@ public class PriceAlert
     }
 
     /// <summary>
-    /// Updates the last triggered timestamp, increments counter, and sets hysteresis state
+    /// Updates the last triggered timestamp, increments counter, and disarms the alert for hysteresis
     /// </summary>
     /// <param name="currentChange">The current price change percentage that triggered the alert</param>
     public void RecordTrigger(decimal currentChange)
@@ -113,10 +113,47 @@ public class PriceAlert
         LastTriggeredAt = DateTime.UtcNow.ToBinary();
         TriggerCount++;
 
-        // Set hysteresis threshold and direction based on which way the price moved
         HysteresisThreshold = currentChange;
-        LastTriggerDirection = currentChange > 0 ? AlertDirection.Up : AlertDirection.Down;
+        LastTriggerDirection = GetTriggerDirection();
 
+        UpdatedAt = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Gets the direction in which this alert fires; <see cref="AlertDirection.Unknown"/> for alerts without hysteresis
+    /// </summary>
+    /// <returns>
+    /// <see cref="AlertDirection.Up"/> for high spread alerts and for price change alerts with a greater-than condition;
+    /// <see cref="AlertDirection.Down"/> for low spread alerts and for price change alerts with a less-than condition;
+    /// otherwise <see cref="AlertDirection.Unknown"/>.
+    /// </returns>
+    public AlertDirection GetTriggerDirection()
+    {
+        return AlertType switch
+        {
+            AlertType.HighSpreadAlert => AlertDirection.Up,
+            AlertType.LowSpreadAlert => AlertDirection.Down,
+            AlertType.PriceChange => Condition switch
+            {
+                AlertCondition.GreaterThan or AlertCondition.GreaterThanOrEqual => AlertDirection.Up,
+                AlertCondition.LessThan or AlertCondition.LessThanOrEqual => AlertDirection.Down,
+                _ => AlertDirection.Unknown
+            },
+            _ => AlertDirection.Unknown
+        };
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether the alert may fire; false while it is disarmed after a trigger
+    /// </summary>
+    public bool IsArmed => LastTriggerDirection == AlertDirection.Unknown;
+
+    /// <summary>
+    /// Re-arms a disarmed alert so that it can fire again on the next crossing
+    /// </summary>
+    public void Rearm()
+    {
+        LastTriggerDirection = AlertDirection.Unknown;
         UpdatedAt = DateTime.UtcNow;
     }
 

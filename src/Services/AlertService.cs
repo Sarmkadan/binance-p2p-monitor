@@ -128,18 +128,24 @@ public class AlertService : IAlertService
 
             foreach (var alert in alerts)
             {
-                if (alert.IsInCooldownPeriod(_settings.AlertCooldownMinutes))
-                    continue;
-
-                if (alert.IsMuted)
-                    continue;
-
                 var changePercent = alert.AlertType switch
                 {
                     AlertType.PriceChange => currentPrice.BuyChangePercent,
                     AlertType.HighSpreadAlert or AlertType.LowSpreadAlert => currentPrice.CalculateSpread(),
                     _ => 0
                 };
+
+                // Re-arm before the cooldown/mute checks so a retreat is never missed
+                if (TryRearm(alert, changePercent))
+                {
+                    await UpdateAlertAsync(alert).ConfigureAwait(false);
+                }
+
+                if (alert.IsInCooldownPeriod(_settings.AlertCooldownMinutes))
+                    continue;
+
+                if (alert.IsMuted)
+                    continue;
 
                 if (ShouldTriggerWithHysteresis(alert, changePercent))
                 {
@@ -172,102 +178,54 @@ public class AlertService : IAlertService
     }
 
     /// <summary>
-    /// Determines if an alert should trigger considering hysteresis
+    /// Re-arms a disarmed alert once the observed change has retreated beyond the hysteresis band
+    /// (below threshold minus margin for upward alerts, above threshold plus margin for downward alerts).
+    /// </summary>
+    /// <param name="alert">The alert to evaluate; modified in place when re-armed.</param>
+    /// <param name="currentChange">Current price change or spread percentage.</param>
+    /// <returns>True if the alert was re-armed and must be persisted; otherwise false.</returns>
+    private bool TryRearm(PriceAlert alert, decimal currentChange)
+    {
+        if (alert.IsArmed)
+            return false;
+
+        var margin = GetHysteresisMargin(alert);
+        var retreated = alert.LastTriggerDirection switch
+        {
+            AlertDirection.Up => currentChange < alert.Threshold - margin,
+            AlertDirection.Down => currentChange > alert.Threshold + margin,
+            _ => true
+        };
+
+        if (!retreated)
+            return false;
+
+        alert.Rearm();
+        return true;
+    }
+
+    /// <summary>
+    /// Gets the hysteresis margin, in percentage points, that the value must retreat past before a disarmed alert re-arms.
+    /// </summary>
+    /// <param name="alert">The alert whose margin is requested.</param>
+    /// <returns>The spread margin for spread alerts; the price change margin otherwise.</returns>
+    private decimal GetHysteresisMargin(PriceAlert alert)
+    {
+        return alert.AlertType is AlertType.HighSpreadAlert or AlertType.LowSpreadAlert
+            ? _settings.SpreadHysteresisPercent
+            : _settings.PriceChangeHysteresisPercent;
+    }
+
+    /// <summary>
+    /// Determines if an alert should fire: it must be armed and its condition must hold.
+    /// Re-arming is handled separately by <see cref="TryRearm"/>.
     /// </summary>
     /// <param name="alert">The alert to check</param>
     /// <param name="currentChange">Current price change percentage</param>
     /// <returns>True if the alert should trigger</returns>
-    private bool ShouldTriggerWithHysteresis(PriceAlert alert, decimal currentChange)
+    private static bool ShouldTriggerWithHysteresis(PriceAlert alert, decimal currentChange)
     {
-        // If alert has never triggered before, use normal triggering logic
-        if (alert.LastTriggeredAt is null)
-        {
-            return alert.ShouldTrigger(currentChange);
-        }
-
-        // If alert is in cooldown period, don't trigger
-        if (alert.IsInCooldownPeriod(_settings.AlertCooldownMinutes))
-        {
-            return false;
-        }
-
-        // Check if alert should trigger based on its condition
-        if (!alert.ShouldTrigger(currentChange))
-        {
-            return false;
-        }
-
-        // For price change alerts, apply hysteresis
-        if (alert.AlertType == AlertType.PriceChange)
-        {
-            // Calculate hysteresis threshold based on alert type
-            decimal hysteresisMargin = _settings.PriceChangeHysteresisPercent;
-
-            // For alerts that trigger when price goes above threshold
-            if (alert.Condition == AlertCondition.GreaterThan || alert.Condition == AlertCondition.GreaterThanOrEqual)
-            {
-                // Price must drop below: threshold - hysteresis to re-trigger
-                // Example: threshold=5%, hysteresis=0.5%, alert triggers when price > 5%
-                // After triggering, price must drop below 4.5% to re-trigger
-                decimal hysteresisThreshold = alert.Threshold - hysteresisMargin;
-
-                // If we haven't triggered yet, or price moved back past hysteresis threshold
-                if (alert.LastTriggerDirection == AlertDirection.Up)
-                {
-                    // Price went up to trigger, now must drop back below hysteresis threshold
-                    return currentChange < hysteresisThreshold;
-                }
-            }
-
-            // For alerts that trigger when price goes below threshold
-            if (alert.Condition == AlertCondition.LessThan || alert.Condition == AlertCondition.LessThanOrEqual)
-            {
-                // Price must rise above: threshold + hysteresis to re-trigger
-                // Example: threshold=2%, hysteresis=0.5%, alert triggers when price < 2%
-                // After triggering, price must rise above 2.5% to re-trigger
-                decimal hysteresisThreshold = alert.Threshold + hysteresisMargin;
-
-                // If we haven't triggered yet, or price moved back past hysteresis threshold
-                if (alert.LastTriggerDirection == AlertDirection.Down)
-                {
-                    // Price went down to trigger, now must rise above hysteresis threshold
-                    return currentChange > hysteresisThreshold;
-                }
-            }
-        }
-
-        // For spread alerts, apply hysteresis
-        if (alert.AlertType == AlertType.HighSpreadAlert || alert.AlertType == AlertType.LowSpreadAlert)
-        {
-            decimal hysteresisMargin = _settings.SpreadHysteresisPercent;
-
-            // For high spread alerts (trigger when spread > threshold)
-            if (alert.AlertType == AlertType.HighSpreadAlert)
-            {
-                // Spread must drop below: threshold - hysteresis to re-trigger
-                decimal hysteresisThreshold = alert.Threshold - hysteresisMargin;
-
-                if (alert.LastTriggerDirection == AlertDirection.Up)
-                {
-                    return currentChange < hysteresisThreshold;
-                }
-            }
-
-            // For low spread alerts (trigger when spread < threshold)
-            if (alert.AlertType == AlertType.LowSpreadAlert)
-            {
-                // Spread must rise above: threshold + hysteresis to re-trigger
-                decimal hysteresisThreshold = alert.Threshold + hysteresisMargin;
-
-                if (alert.LastTriggerDirection == AlertDirection.Down)
-                {
-                    return currentChange > hysteresisThreshold;
-                }
-            }
-        }
-
-        // For other alert types or first-time triggers, use normal logic
-        return true;
+        return alert.IsArmed && alert.ShouldTrigger(currentChange);
     }
 
     /// <summary>

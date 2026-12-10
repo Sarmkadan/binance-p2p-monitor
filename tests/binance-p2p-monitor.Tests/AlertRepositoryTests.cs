@@ -43,7 +43,9 @@ public class AlertRepositoryTests : IDisposable
                 UpdatedAt TEXT NOT NULL,
                 LastTriggeredAt INTEGER,
                 TriggerCount INTEGER NOT NULL,
-                Notes TEXT
+                Notes TEXT,
+                HysteresisThreshold REAL NOT NULL DEFAULT 0,
+                LastTriggerDirection INTEGER NOT NULL DEFAULT 0
             );");
         _context.ExecuteCommand(@"
             CREATE TABLE PriceHistory (
@@ -233,5 +235,40 @@ public class AlertRepositoryTests : IDisposable
         // Assert
         userAlerts.Should().HaveCount(2);
         userAlerts.Should().AllSatisfy(a => a.UserId.Should().Be(userId));
+    }
+
+    /// <summary>
+    /// Tests that the hysteresis threshold and last trigger direction survive add, update and reload.
+    /// </summary>
+    [Fact]
+    public async Task HysteresisState_ShouldRoundTripThroughAddAndUpdate()
+    {
+        // Arrange
+        var alert = CreateTestAlert();
+        alert.HysteresisThreshold = 4.25m;
+        alert.LastTriggerDirection = AlertDirection.Up;
+
+        // Act
+        var id = await _alertRepository.AddAsync(alert).ConfigureAwait(false);
+        var stored = await _alertRepository.GetByIdAsync(id).ConfigureAwait(false);
+
+        // Assert
+        stored.Should().NotBeNull();
+        stored!.HysteresisThreshold.Should().Be(4.25m);
+        stored.LastTriggerDirection.Should().Be(AlertDirection.Up);
+
+        // Arrange
+        stored.HysteresisThreshold = 3.5m;
+        stored.LastTriggerDirection = AlertDirection.Down;
+
+        // Act
+        var updated = await _alertRepository.UpdateAsync(stored).ConfigureAwait(false);
+        var reloaded = await _alertRepository.GetByIdAsync(id).ConfigureAwait(false);
+
+        // Assert
+        updated.Should().BeTrue();
+        reloaded.Should().NotBeNull();
+        reloaded!.HysteresisThreshold.Should().Be(3.5m);
+        reloaded.LastTriggerDirection.Should().Be(AlertDirection.Down);
     }
 }

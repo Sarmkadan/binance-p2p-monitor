@@ -174,4 +174,145 @@ public class AlertServiceTests
 
         result.Should().BeEquivalentTo(alerts);
     }
+
+    /// <summary>
+    /// Creates an alert service with cooldown disabled so that only the armed state gates re-triggering.
+    /// </summary>
+    /// <returns>An alert service backed by the mocked alert repository.</returns>
+    private AlertService CreateServiceWithoutCooldown()
+    {
+        var settings = new AppSettings
+        {
+            MaxAlertsPerUser = 5,
+            AlertCooldownMinutes = 0,
+            PriceChangeHysteresisPercent = 0.5m,
+            SpreadHysteresisPercent = 0.3m
+        };
+
+        return new AlertService(
+            _mockAlertRepository,
+            settings,
+            _mockLogger,
+            Substitute.For<ITelegramNotificationClient>(),
+            Substitute.For<IWebhookNotificationClient>());
+    }
+
+    /// <summary>
+    /// Creates a persisted-looking alert of the given type, condition and threshold.
+    /// </summary>
+    private static PriceAlert HysteresisAlert(AlertType alertType, AlertCondition condition, decimal threshold) => new()
+    {
+        Id = 1,
+        UserId = 1,
+        Asset = "USDT",
+        Fiat = "UAH",
+        AlertType = alertType,
+        Condition = condition,
+        Threshold = threshold,
+        IsEnabled = true,
+        CreatedAt = DateTime.UtcNow,
+        UpdatedAt = DateTime.UtcNow
+    };
+
+    /// <summary>
+    /// Creates a price whose buy change percentage is the given value.
+    /// </summary>
+    private static Price PriceWithBuyChange(decimal buyChangePercent) => new()
+    {
+        Asset = "USDT",
+        Fiat = "UAH",
+        BuyPrice = 100m,
+        SellPrice = 101m,
+        BuyChangePercent = buyChangePercent
+    };
+
+    /// <summary>
+    /// Creates a price whose spread (sell over buy) equals the given percentage.
+    /// </summary>
+    private static Price PriceWithSpread(decimal spreadPercent) => new()
+    {
+        Asset = "USDT",
+        Fiat = "UAH",
+        BuyPrice = 100m,
+        SellPrice = 100m + spreadPercent,
+        BuyChangePercent = 0m
+    };
+
+    /// <summary>
+    /// Feeds one price to the service with the alert returned by the mocked repository and returns how many alerts fired.
+    /// </summary>
+    private async Task<int> CheckAsync(AlertService service, PriceAlert alert, Price price)
+    {
+        _mockAlertRepository.GetAlertsByAssetAndFiatAsync(price.Asset, price.Fiat)
+            .Returns(Task.FromResult<IEnumerable<PriceAlert>>(new List<PriceAlert> { alert }));
+
+        var triggered = await service.CheckTriggersAsync(price);
+        return triggered.Count();
+    }
+
+    /// <summary>
+    /// Tests that a greater-than price alert fires, stays silent while above threshold, re-arms only after
+    /// retreating below threshold minus margin, persists each state change, and fires on the next crossing.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_GreaterThanAlert_ReArmsAfterRetreatAndFiresAgain()
+    {
+        var service = CreateServiceWithoutCooldown();
+        var alert = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+        var persistedDirections = new List<AlertDirection>();
+        _mockAlertRepository.UpdateAsync(Arg.Do<PriceAlert>(a => persistedDirections.Add(a.LastTriggerDirection)))
+            .Returns(true);
+
+        (await CheckAsync(service, alert, PriceWithBuyChange(6m))).Should().Be(1);
+        (await CheckAsync(service, alert, PriceWithBuyChange(5.5m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithBuyChange(4.7m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithBuyChange(4.4m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithBuyChange(6m))).Should().Be(1);
+
+        persistedDirections.Should().Equal(AlertDirection.Up, AlertDirection.Unknown, AlertDirection.Up);
+    }
+
+    /// <summary>
+    /// Tests that a less-than price alert fires, stays silent while below the rise band, re-arms only after
+    /// rising above threshold plus margin, persists each state change, and fires on the next crossing.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_LessThanAlert_ReArmsAfterRetreatAndFiresAgain()
+    {
+        var service = CreateServiceWithoutCooldown();
+        var alert = HysteresisAlert(AlertType.PriceChange, AlertCondition.LessThan, 2m);
+        var persistedDirections = new List<AlertDirection>();
+        _mockAlertRepository.UpdateAsync(Arg.Do<PriceAlert>(a => persistedDirections.Add(a.LastTriggerDirection)))
+            .Returns(true);
+
+        (await CheckAsync(service, alert, PriceWithBuyChange(1m))).Should().Be(1);
+        (await CheckAsync(service, alert, PriceWithBuyChange(1.5m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithBuyChange(2.2m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithBuyChange(2.8m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithBuyChange(1m))).Should().Be(1);
+
+        persistedDirections.Should().Equal(AlertDirection.Down, AlertDirection.Unknown, AlertDirection.Down);
+    }
+
+    /// <summary>
+    /// Tests that a high spread alert fires, stays silent while in the hysteresis band, re-arms only after
+    /// the spread falls below threshold minus the spread margin, persists each state change, and fires again.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_HighSpreadAlert_ReArmsAfterRetreatAndFiresAgain()
+    {
+        var service = CreateServiceWithoutCooldown();
+        var alert = HysteresisAlert(AlertType.HighSpreadAlert, AlertCondition.GreaterThan, 1.5m);
+        var persistedDirections = new List<AlertDirection>();
+        _mockAlertRepository.UpdateAsync(Arg.Do<PriceAlert>(a => persistedDirections.Add(a.LastTriggerDirection)))
+            .Returns(true);
+
+        (await CheckAsync(service, alert, PriceWithSpread(2m))).Should().Be(1);
+        (await CheckAsync(service, alert, PriceWithSpread(1.8m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithSpread(1.4m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithSpread(1.1m))).Should().Be(0);
+        (await CheckAsync(service, alert, PriceWithSpread(2m))).Should().Be(1);
+
+        persistedDirections.Should().Equal(AlertDirection.Up, AlertDirection.Unknown, AlertDirection.Up);
+    }
 }
