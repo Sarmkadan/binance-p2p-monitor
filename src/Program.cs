@@ -7,6 +7,7 @@ using BinanceP2pMonitor.Backtesting;
 using BinanceP2pMonitor.Configuration;
 using BinanceP2pMonitor.Extensions;
 using BinanceP2pMonitor.Integration;
+using BinanceP2pMonitor.Infrastructure;
 using BinanceP2pMonitor.Services;
 using BinanceP2pMonitor.Repositories;
 using BinanceP2pMonitor.Data;
@@ -104,6 +105,12 @@ sealed class Program
             ?? throw new InvalidOperationException("AppSettings section not found in configuration");
         services.AddSingleton(appSettings);
 
+        // Register resilience options
+        var resilienceOptions = context.Configuration.GetSection("Resilience").Get<ResilienceOptions>()
+            ?? new ResilienceOptions();
+        resilienceOptions.Validate();
+        services.AddSingleton(resilienceOptions);
+
         // Register database
         services.AddSingleton<DatabaseContext>();
         services.AddScoped<IDbConnection>(_ => new SqliteConnection(appSettings.DatabaseConnectionString));
@@ -117,8 +124,8 @@ sealed class Program
         // Register services
         services.AddScoped<IDatabaseCleanupService, DatabaseCleanupService>();
 
-        // Register services
-        services.AddScoped<IPriceMonitoringService, PriceMonitoringService>();
+        // Register core services
+        services.AddScoped<PriceMonitoringService>();
         services.AddScoped<IAlertService, AlertService>();
         services.AddScoped<ISpreadAnalysisService, SpreadAnalysisService>();
         services.AddScoped<IPriceHistoryService, PriceHistoryService>();
@@ -127,6 +134,14 @@ sealed class Program
 
         // Register caching
         services.AddSingleton<ICache, MemoryCache>();
+
+        // Register decorated price monitoring service with caching and resilience
+        services.AddScoped<IPriceMonitoringService>(sp =>
+            new CachedPriceMonitoringService(
+                sp.GetRequiredService<PriceMonitoringService>(),
+                sp.GetRequiredService<ICache>(),
+                sp.GetRequiredService<ILogger<CachedPriceMonitoringService>>(),
+                sp.GetRequiredService<ResilienceOptions>()));
 
         // Register event bus
         services.AddSingleton<IEventBus, EventBus>();
