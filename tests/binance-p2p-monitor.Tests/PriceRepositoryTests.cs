@@ -37,7 +37,8 @@ public class PriceRepositoryTests : IDisposable
                 Timestamp TEXT NOT NULL,
                 CreatedAt TEXT NOT NULL,
                 UpdatedAt TEXT NOT NULL,
-                Metadata TEXT
+                Metadata TEXT,
+                UNIQUE(Asset, Fiat)
             );");
         _context.ExecuteCommand(@"
             CREATE TABLE PriceHistory (
@@ -215,9 +216,9 @@ public class PriceRepositoryTests : IDisposable
         // Arrange
         var asset = "USDT";
         var fiat = "UAH";
-        await _priceRepository.AddAsync(CreateTestPrice(asset, fiat, buyPrice: 38.0m, sellPrice: 38.0m, timestamp: DateTime.UtcNow.AddHours(-1))).ConfigureAwait(false);
-        await _priceRepository.AddAsync(CreateTestPrice(asset, fiat, buyPrice: 39.0m, sellPrice: 39.0m, timestamp: DateTime.UtcNow.AddHours(-2))).ConfigureAwait(false);
-        
+        // Prices holds one row per asset/fiat pair, so the average is over that single row
+        await _priceRepository.AddAsync(CreateTestPrice(asset, fiat, buyPrice: 38.0m, sellPrice: 39.0m, timestamp: DateTime.UtcNow.AddHours(-1))).ConfigureAwait(false);
+
         // Act
         var avgPrice = await _priceRepository.GetAveragePriceAsync(asset, fiat, 24).ConfigureAwait(false);
 

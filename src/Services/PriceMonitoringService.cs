@@ -98,9 +98,12 @@ public class PriceMonitoringService : IPriceMonitoringService
 
 		try
 		{
-var added = await _priceRepository.AddAsync(price).ConfigureAwait(false);
-			if (added > 0)
+			var priceId = await _priceRepository.AddAsync(price).ConfigureAwait(false);
+			if (priceId > 0)
 			{
+				// History rows reference Prices(Id), so the stored id must be on the price before recording
+				price.Id = priceId;
+
 				// Record history and check alerts
 				await _historyService.RecordPriceAsync(price).ConfigureAwait(false);
 				var triggeredAlerts = await _alertService.CheckTriggersAsync(price).ConfigureAwait(false);

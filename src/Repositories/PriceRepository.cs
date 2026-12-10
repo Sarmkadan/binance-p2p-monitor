@@ -180,12 +180,20 @@ public class PriceRepository : IPriceRepository
                 throw new InvalidPriceException("Price data is invalid");
 
             const string sql = @"
-                INSERT OR REPLACE INTO Prices
+                INSERT INTO Prices
                 (Asset, Fiat, BuyPrice, SellPrice, BuyChangePercent, SellChangePercent,
                  Timestamp, CreatedAt, UpdatedAt, Metadata)
                 VALUES (@Asset, @Fiat, @BuyPrice, @SellPrice, @BuyChangePercent,
-                        @SellChangePercent, @Timestamp, @CreatedAt, @UpdatedAt, @Metadata);
-                SELECT last_insert_rowid();";
+                        @SellChangePercent, @Timestamp, @CreatedAt, @UpdatedAt, @Metadata)
+                ON CONFLICT(Asset, Fiat) DO UPDATE SET
+                    BuyPrice = excluded.BuyPrice,
+                    SellPrice = excluded.SellPrice,
+                    BuyChangePercent = excluded.BuyChangePercent,
+                    SellChangePercent = excluded.SellChangePercent,
+                    Timestamp = excluded.Timestamp,
+                    UpdatedAt = excluded.UpdatedAt,
+                    Metadata = excluded.Metadata
+                RETURNING Id;";
 
             var parameters = new Dictionary<string, object>
             {
