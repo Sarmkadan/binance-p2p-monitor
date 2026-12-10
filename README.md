@@ -1027,8 +1027,8 @@ else
 ### Connection lifecycle
 
 - **`ConnectAsync()`** opens a `ClientWebSocket` to `wss://stream.binance.com:9443/ws`. It is idempotent — if already connected it returns immediately. On failure it throws an `ApiException` with code `WEBSOCKET_CONNECT_FAILED`.
-- **`DisconnectAsync()`** stops the keepalive timer and closes the socket with a `NormalClosure` status.
-- **`Dispose()`** cancels the receive loop, waits up to 2 seconds for it to drain, then disposes the socket, timer, and cancellation token source.
+- **`DisconnectAsync()`** cancels the lifetime token first, so no reconnect is started afterwards, then closes the socket with a `NormalClosure` status.
+- **`Dispose()`** cancels the lifetime token and the receive loop, waits up to 2 seconds for the receive loop and any in-flight reconnect loop, then disposes the socket and the cancellation token sources.
 
 ### Subscribing to pairs
 
@@ -1044,8 +1044,9 @@ else
 
 ### Keepalive and reconnection
 
-- A `Timer` sends a JSON `ping` every 20 minutes to prevent the server-side ~30-minute idle timeout.
-- On an unexpected close or `WebSocketException`, the service stops the keepalive timer and attempts to reconnect with exponential backoff (5s, 10s, 20s, …) up to `MaxReconnectAttempts` (10). If the server closes the connection, reconnection is triggered the same way.
+- The socket is created with `ClientWebSocket.Options.KeepAliveInterval` set to 20 minutes, which makes `ClientWebSocket` send unsolicited pong frames. Server-sent WebSocket ping frames are answered automatically by `ClientWebSocket`. No application-level JSON `ping` is sent: Binance stream requests are JSON `SUBSCRIBE`/`UNSUBSCRIBE` messages, and a `ping` object is not one of them.
+- A server `Close` frame, a `ConnectionClosedPrematurely` or `InvalidState` `WebSocketException`, or any other `WebSocketException` marks the connection as lost and starts the reconnect loop. It retries with exponential backoff (5s, 10s, 20s, …) up to `MaxReconnectAttempts` (10); a failed attempt does not end the loop until the limit is reached.
+- The reconnect loop is bound to a lifetime cancellation token that only `DisconnectAsync()` and `Dispose()` cancel, so a deliberate stop cancels pending or in-flight attempts and no reconnect starts afterwards.
 
 ## Doctor Command
 

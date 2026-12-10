@@ -1,4 +1,5 @@
 #nullable enable
+using System.Net.WebSockets;
 using BinanceP2pMonitor.Services;
 using Microsoft.Extensions.Logging;
 
@@ -153,5 +154,93 @@ public class WebSocketServiceTests
 
         parsed.Should().BeFalse();
         args.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Tests that every consecutive failed reconnect attempt is made, up to the reconnect limit.
+    /// </summary>
+    [Fact]
+    public async Task ReconnectLoop_ConsecutiveFailedConnects_AttemptsAllReconnects()
+    {
+        using var service = new ReconnectTestService(TimeSpan.FromMilliseconds(1));
+        await service.ConnectAsync();
+
+        service.SimulateConnectionLost();
+        await WaitUntilAsync(() => service.ConnectCalls >= 1 + MaxReconnectAttempts, TimeSpan.FromSeconds(10));
+
+        // One initial connect plus one handshake per reconnect attempt
+        service.ConnectCalls.Should().Be(1 + MaxReconnectAttempts);
+    }
+
+    /// <summary>
+    /// Tests that DisconnectAsync cancels the reconnect loop so no further connect attempts are made.
+    /// </summary>
+    [Fact]
+    public async Task DisconnectAsync_DuringReconnect_StopsFurtherAttempts()
+    {
+        using var service = new ReconnectTestService(TimeSpan.FromMilliseconds(50));
+        await service.ConnectAsync();
+
+        service.SimulateConnectionLost();
+        await WaitUntilAsync(() => service.ConnectCalls >= 3, TimeSpan.FromSeconds(10));
+
+        await service.DisconnectAsync();
+        var callsAtStop = service.ConnectCalls;
+
+        // Without cancellation the 50ms reconnect delay would allow several more attempts in this window
+        await Task.Delay(TimeSpan.FromMilliseconds(300));
+
+        service.ConnectCalls.Should().Be(callsAtStop);
+        callsAtStop.Should().BeLessThan(1 + MaxReconnectAttempts);
+    }
+
+    private const int MaxReconnectAttempts = 10;
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException("Condition was not met in time");
+
+            await Task.Delay(5);
+        }
+    }
+
+    /// <summary>
+    /// Test double that replaces the network handshake: the first connect succeeds without a socket,
+    /// every later connect fails, and the reconnect delay is injected.
+    /// </summary>
+    private sealed class ReconnectTestService : WebSocketService
+    {
+        private readonly TimeSpan _reconnectDelay;
+        private int _connectCalls;
+
+        public ReconnectTestService(TimeSpan reconnectDelay)
+            : base(Mock.Of<ILogger<WebSocketService>>())
+        {
+            _reconnectDelay = reconnectDelay;
+        }
+
+        /// <summary>
+        /// Number of handshakes attempted, including the initial connect.
+        /// </summary>
+        public int ConnectCalls => Volatile.Read(ref _connectCalls);
+
+        /// <summary>
+        /// Simulates a dropped connection by starting the reconnect loop.
+        /// </summary>
+        public void SimulateConnectionLost() => HandleConnectionLost();
+
+        protected override TimeSpan GetReconnectDelay(int attempt) => _reconnectDelay;
+
+        protected override Task ConnectSocketAsync(ClientWebSocket socket, Uri uri, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _connectCalls) == 1)
+                return Task.CompletedTask;
+
+            throw new WebSocketException("Simulated connect failure");
+        }
     }
 }
