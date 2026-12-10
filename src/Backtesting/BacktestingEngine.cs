@@ -115,11 +115,13 @@ public sealed class BacktestingEngine : IBacktestingService
         var trades = new List<BacktestTrade>(history.Count / options.LookbackPeriod + 1);
         var curve = new List<EquityCurvePoint>(history.Count + 1);
 
-        decimal equity = options.InitialEquity;
-        decimal peakEquity = equity;
+        // Free cash: debited when a position opens, credited back when it closes.
+        // Account equity is cash plus the mark-to-market value of open positions.
+        decimal cash = options.InitialEquity;
+        decimal peakEquity = cash;
         int tradeId = 0;
 
-        curve.Add(new EquityCurvePoint(history[0].RecordedAt, equity, 0m));
+        curve.Add(new EquityCurvePoint(history[0].RecordedAt, cash, 0m));
 
         for (int i = options.LookbackPeriod; i < history.Count; i++)
         {
@@ -148,8 +150,8 @@ public sealed class BacktestingEngine : IBacktestingService
                 decimal netPnl = grossPnl - pos.EntryCost - exitCost;
                 decimal returnPct = pos.Value > 0 ? Math.Round(netPnl / pos.Value * 100m, 6) : 0m;
 
-                // Restore capital: pos.Value was already debited on entry
-                equity += pos.Value + grossPnl - exitCost;
+                // Return the position's value (debited on entry) plus its P&L, net of exit cost
+                cash += pos.Value + grossPnl - exitCost;
 
                 trades.Add(new BacktestTrade(
                     ++tradeId,
@@ -178,20 +180,23 @@ public sealed class BacktestingEngine : IBacktestingService
                 // Momentum filter: spread must be above its own rolling average
                 if (spread > maSpread)
                 {
-                    decimal positionValue = equity * options.PositionSizeFraction;
-                    if (positionValue > 0 && equity >= positionValue)
+                    // Size on account equity (mark-to-market), not on free cash
+                    decimal sizingEquity = MarkToMarket(cash, openPositions, midPrice);
+                    decimal positionValue = sizingEquity * options.PositionSizeFraction;
+                    if (positionValue > 0 && cash >= positionValue)
                     {
                         decimal entryCost = positionValue * options.TransactionCostPercent / 100m;
-                        equity -= positionValue + entryCost;
+                        cash -= positionValue + entryCost;
                         openPositions.Add((i, midPrice, positionValue, entryCost));
                     }
                 }
             }
 
-            // ── 3. Record equity curve point ───────────────────────────────
-            peakEquity = Math.Max(peakEquity, equity);
-            decimal drawdown = peakEquity > 0 ? (peakEquity - equity) / peakEquity * 100m : 0m;
-            curve.Add(new EquityCurvePoint(bar.RecordedAt, Math.Round(equity, 4), Math.Round(drawdown, 6)));
+            // ── 3. Record mark-to-market equity curve point ────────────────
+            decimal barEquity = MarkToMarket(cash, openPositions, midPrice);
+            peakEquity = Math.Max(peakEquity, barEquity);
+            decimal drawdown = peakEquity > 0 ? (peakEquity - barEquity) / peakEquity * 100m : 0m;
+            curve.Add(new EquityCurvePoint(bar.RecordedAt, Math.Round(barEquity, 4), Math.Round(drawdown, 6)));
         }
 
         // ── 4. Force-close any remaining positions at end of data ──────────
@@ -207,7 +212,7 @@ public sealed class BacktestingEngine : IBacktestingService
             decimal netPnl = grossPnl - pos.EntryCost - exitCost;
             decimal returnPct = pos.Value > 0 ? Math.Round(netPnl / pos.Value * 100m, 6) : 0m;
 
-            equity += pos.Value + grossPnl - exitCost;
+            cash += pos.Value + grossPnl - exitCost;
 
             trades.Add(new BacktestTrade(
                 ++tradeId,
@@ -221,15 +226,37 @@ public sealed class BacktestingEngine : IBacktestingService
                 CloseReason.EndOfData));
         }
 
-        peakEquity = Math.Max(peakEquity, equity);
-        decimal finalDrawdown = peakEquity > 0 ? (peakEquity - equity) / peakEquity * 100m : 0m;
-        curve.Add(new EquityCurvePoint(lastBar.RecordedAt, Math.Round(equity, 4), Math.Round(finalDrawdown, 6)));
+        // All positions are closed here, so account equity is exactly cash.
+        decimal finalEquity = cash;
+        peakEquity = Math.Max(peakEquity, finalEquity);
+        decimal finalDrawdown = peakEquity > 0 ? (peakEquity - finalEquity) / peakEquity * 100m : 0m;
+        curve.Add(new EquityCurvePoint(lastBar.RecordedAt, Math.Round(finalEquity, 4), Math.Round(finalDrawdown, 6)));
 
         _logger.LogInformation(
             "Strategy simulation complete — {Trades} trades, final equity {Equity:F2}",
-            trades.Count, equity);
+            trades.Count, finalEquity);
 
         return (trades, curve);
+    }
+
+    /// <summary>
+    /// Account equity at <paramref name="midPrice"/>: free cash plus each open position's
+    /// value revalued from its entry mid-price. Exit cost is not deducted because it is
+    /// not yet incurred.
+    /// </summary>
+    private static decimal MarkToMarket(
+        decimal cash,
+        IReadOnlyList<(int Bar, decimal Mid, decimal Value, decimal EntryCost)> openPositions,
+        decimal midPrice)
+    {
+        decimal equity = cash;
+        foreach (var pos in openPositions)
+        {
+            decimal priceChange = pos.Mid > 0 ? (midPrice - pos.Mid) / pos.Mid * 100m : 0m;
+            equity += pos.Value + pos.Value * priceChange / 100m;
+        }
+
+        return equity;
     }
 
     // ── Private — signal extraction ──────────────────────────────────────────
@@ -398,10 +425,21 @@ public sealed class BacktestingEngine : IBacktestingService
             ? (finalEquity - options.InitialEquity) / options.InitialEquity * 100m
             : 0m;
 
+        // Annualisation is only meaningful over a full day: extrapolating a few minutes of
+        // history to a year gives an exponent in the tens of thousands, which overflows to
+        // Infinity or beyond decimal range. Below the minimum, or when the result is not
+        // representable, AnnualisedReturnPercent (and therefore Calmar) is reported as 0.
+        const double minAnnualisationDays = 1.0;
+        const double maxRepresentableGrowth = (double)decimal.MaxValue / 100.0;
+
         double days = (history[^1].RecordedAt - history[0].RecordedAt).TotalDays;
-        decimal annualisedReturn = days > 0 && options.InitialEquity > 0
-            ? ((decimal)Math.Pow((double)(finalEquity / options.InitialEquity), 365.0 / days) - 1m) * 100m
-            : 0m;
+        decimal annualisedReturn = 0m;
+        if (days >= minAnnualisationDays && options.InitialEquity > 0)
+        {
+            double growth = Math.Pow((double)(finalEquity / options.InitialEquity), 365.0 / days);
+            if (double.IsFinite(growth) && growth >= 0 && growth < maxRepresentableGrowth)
+                annualisedReturn = ((decimal)growth - 1m) * 100m;
+        }
 
         var winners = trades.Where(t => t.IsWinner).ToList();
         var losers = trades.Where(t => !t.IsWinner).ToList();
