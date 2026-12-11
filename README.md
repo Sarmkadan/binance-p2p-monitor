@@ -1086,13 +1086,16 @@ The `prune` command (`src/Commands/PruneCommand.cs`) deletes historical price da
 
 ```
 binance-p2p-monitor prune --days=30
-binance-p2p-monitor prune --days=90
+binance-p2p-monitor prune --days=90 --yes
+binance-p2p-monitor prune --days=30 --dry-run
 binance-p2p-monitor prune --help
 ```
 
 ### Options
 
 - `--days=DAYS` — required. The number of days of history to keep; records older than this are deleted. Must be a positive integer.
+- `--yes`, `-y` — skips the confirmation prompt and deletes immediately. Required when standard input is not a terminal (cron, Docker, CI); see the non-interactive rule below.
+- `--dry-run` — prints the current total record count and the retention cutoff (UTC, `now - DAYS`) and exits with `0`. Nothing is deleted and no prompt is shown. Works in non-interactive mode without `--yes`.
 - `-h, --help` — shows the help message.
 
 ### Behavior
@@ -1102,8 +1105,12 @@ The command validates its arguments up front: `--days` is required, and its valu
 On a valid invocation it proceeds as follows:
 
 1. Prints a `Database Prune` header and records the current total history count via `IDatabaseCleanupService.GetTotalHistoryCountAsync()`.
-2. Prints a warning that the operation will permanently delete historical price data and prompts `Are you sure you want to continue? (yes/no)`. If the user does not answer `yes`, the operation is cancelled and the command returns `0`.
-3. On confirmation, calls `IDatabaseCleanupService.DeleteOldRecordsAsync(days)` to delete records older than the threshold.
+2. Prints a warning that the operation will permanently delete historical price data. Unless `--yes` was given, it prompts `Are you sure you want to continue? (yes/no)` and reads the answer through the injected `IConsoleInput`. If the user does not answer `yes`, the operation is cancelled and the command returns `0`.
+3. On confirmation (or with `--yes`), calls `IDatabaseCleanupService.DeleteOldRecordsAsync(days)` to delete records older than the threshold.
 4. Re-queries the total history count, then prints the number of records deleted and the remaining total, returning exit code `0`.
+
+`--dry-run` is handled before any prompt or deletion: after validation it prints the total record count and the retention cutoff, then returns `0`.
+
+**Non-interactive rule:** if `--yes` is not given and standard input is redirected (`Console.IsInputRedirected` is true, as in cron, Docker without `-it`, or CI), the command does not prompt. It prints an error saying `--yes` is required in non-interactive mode, deletes nothing, and returns exit code `1`. Previously such a run was treated as a cancelled prompt and returned `0`, so scheduled prunes silently deleted nothing.
 
 Any exception during execution is logged through the injected `ILogger<PruneCommand>`, printed as an error, and the command returns exit code `1`. The command depends on `IDatabaseCleanupService` (see the `DatabaseCleanupService` section above), which performs the actual deletion and count reporting.
