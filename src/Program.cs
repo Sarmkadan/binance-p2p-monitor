@@ -39,11 +39,17 @@ sealed class Program
     /// <summary>
     /// Serves as the application entry point
     /// </summary>
-    /// <param name="args">Command-line arguments used to configure the application.</param>
-    /// <returns>A task that represents the lifetime of the application.</returns>
-    static async Task Main(string[] args)
+    /// <param name="args">Command-line arguments: the command name followed by its options.</param>
+    /// <returns>
+    /// The process exit code. For the long-running path (no arguments or <c>monitor</c>) this is 0 after the host stops;
+    /// for other commands it is the exit code of the dispatched command.
+    /// </returns>
+    static async Task<int> Main(string[] args)
     {
-        var host = Host.CreateDefaultBuilder(args)
+        var runsHostedServices = RunsHostedServices(args);
+
+        // One-shot commands must not receive raw arguments: options such as --format=json would be read as configuration keys.
+        var host = Host.CreateDefaultBuilder(runsHostedServices ? args : Array.Empty<string>())
             .ConfigureAppConfiguration((context, config) =>
             {
                 config.SetBasePath(Directory.GetCurrentDirectory())
@@ -62,7 +68,13 @@ sealed class Program
             var commandFactory = host.Services.GetRequiredService<CommandFactory>();
             RegisterCommands(commandFactory);
 
-            await host.RunAsync();
+            if (runsHostedServices)
+            {
+                await host.RunAsync();
+                return 0;
+            }
+
+            return await RunOneShotCommandAsync(host.Services, args);
         }
         catch (Exception ex)
         {
@@ -81,6 +93,45 @@ sealed class Program
         finally
         {
             host.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Decides whether the process runs the hosted services (price monitoring, cleanup, daily summary) until stopped.
+    /// That is the case with no arguments or for <c>monitor</c>, unless help is requested.
+    /// </summary>
+    private static bool RunsHostedServices(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            return true;
+        }
+
+        return string.Equals(args[0], "monitor", StringComparison.OrdinalIgnoreCase)
+            && !args.Any(arg => arg is "-h" or "--help");
+    }
+
+    /// <summary>
+    /// Runs a single command without starting hosted services; Ctrl+C cancels the command.
+    /// </summary>
+    private static async Task<int> RunOneShotCommandAsync(IServiceProvider services, string[] args)
+    {
+        using var cancellation = new CancellationTokenSource();
+        ConsoleCancelEventHandler onCancel = (_, e) =>
+        {
+            e.Cancel = true;
+            cancellation.Cancel();
+        };
+
+        Console.CancelKeyPress += onCancel;
+        try
+        {
+            var dispatcher = services.GetRequiredService<CommandDispatcher>();
+            return await dispatcher.DispatchAsync(args, cancellation.Token);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancel;
         }
     }
 
@@ -149,6 +200,7 @@ sealed class Program
         // Register CLI infrastructure
         services.AddSingleton<CommandParser>();
         services.AddSingleton<CommandFactory>();
+        services.AddSingleton<CommandDispatcher>();
         services.AddSingleton<ConsoleOutputWriter>();
 
         // Register HTTP client and integration services

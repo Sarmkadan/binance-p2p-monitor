@@ -13,6 +13,20 @@ Every token after the command name is classified as follows:
 
 Options, flags, and positional arguments can be interspersed. Repeated keys overwrite earlier values in the same dictionary. The parser does not validate or normalize command and option names, split a raw command-line string, combine short flags, or treat `--` as an end-of-options marker. After parsing non-empty input, it writes a debug log containing the command name and the final option and flag counts.
 
+## Command Dispatch
+
+`src/Program.cs` chooses between two paths from the raw arguments.
+
+- **Long-running:** no arguments, or `monitor` without `-h`/`--help`. The host starts every hosted service (WebSocket price monitoring, statistics collector, database cleanup, daily summary) and runs until stopped. The raw arguments are passed to the host builder. On this path `MonitorCommand` is not executed, so its `--asset`, `--fiat`, `--interval`, and `--format` options are neither applied nor validated.
+- **One-shot:** any other command. The host is built but not started, so no hosted services run, and the raw arguments are not passed to the host builder. `CommandDispatcher` (`src/CLI/CommandDispatcher.cs`) parses the arguments with `CommandParser`, creates the command in a new DI scope, and returns the command's exit code as the process exit code. Ctrl+C cancels the running command through its `CancellationToken`.
+
+On the one-shot path, the dispatcher checks the following in order:
+
+1. An unregistered command name prints `Unknown command: <name>`, followed by the general command list, and exits with `1`.
+2. `-h` or `--help` anywhere after the command name prints that command's help text and exits with `0`. Validation and execution are skipped.
+3. Each error from the command's argument validation is printed, and the command exits with `1` without running.
+4. The command runs. Its return value is the exit code. Any exception is logged and printed to standard error with a prefix that depends on its type (for example `Error:`, `Invalid operation:`, or `Unexpected error:`), and the command exits with `1`. A cancelled command (`OperationCanceledException`) exits with `130`.
+
 ## Compare Command
 
 `compare` retrieves the current buy and sell prices for one asset in two fiat currencies and displays them side by side:
@@ -68,7 +82,7 @@ The implementations in `src/Formatters/` share the `IOutputFormatter` interface.
 - `MarkdownOutputFormatter` (`markdown`) renders public properties as a Markdown table. Values are converted with `ToString()`, null properties appear as `(null)`, and cells are truncated to 50 characters. A null single value produces `(empty)`, while an empty collection produces `(no data)`.
 - `TableOutputFormatter` (`table`) renders the same reflected properties, null marker, and 50-character cell truncation as an ASCII table with borders. Its null and empty results are also `(empty)` and `(no data)` respectively.
 
-Users select a formatter with `--format=FORMAT`, for example `binance-p2p-monitor history --asset=BTC --fiat=USDT --format=csv`. `monitor` and `history` accept `table`, `json`, `csv`, and `markdown` (default `table`). `spread`, `compare`, and `summary` accept `table`, `json`, and `markdown` (default `table`). `export` accepts `csv`, `json`, and `markdown` (default `csv`). The application registers all four formatters and these commands look up the requested value by `FormatType`; lookups during execution are case-insensitive, although `monitor` and `history` validate their format values case-sensitively.
+Users select a formatter with `--format=FORMAT`, for example `binance-p2p-monitor history --asset=BTC --fiat=USDT --format=csv`. `history` accepts `table`, `json`, `csv`, and `markdown` (default `table`). `spread`, `compare`, and `summary` accept `table`, `json`, and `markdown` (default `table`). `export` accepts `csv`, `json`, and `markdown` (default `csv`). The application registers all four formatters and these commands look up the requested value by `FormatType`; lookups during execution are case-insensitive, although `history` validates its format value case-sensitively. `monitor` does not apply `--format` on its long-running path (see [Command Dispatch](#command-dispatch)).
 
 ## UtilityExtensionsTests
 

@@ -31,8 +31,20 @@ public sealed class CommandFactory
     /// <summary>
     /// Creates a command instance by name
     /// </summary>
-    public ICommand? CreateCommand(string commandName)
+    public ICommand? CreateCommand(string commandName) => CreateCommand(commandName, _serviceProvider);
+
+    /// <summary>
+    /// Creates a command instance by name, resolving its constructor dependencies from <paramref name="serviceProvider"/>.
+    /// Pass a DI scope's provider so scoped services resolve within that scope.
+    /// </summary>
+    /// <param name="commandName">The command name (case-insensitive).</param>
+    /// <param name="serviceProvider">The provider used to resolve constructor dependencies.</param>
+    /// <returns>The created command, or <see langword="null"/> when the name is not registered or construction fails (the failure is logged).</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="serviceProvider"/> is <see langword="null"/>.</exception>
+    public ICommand? CreateCommand(string commandName, IServiceProvider serviceProvider)
     {
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+
         var normalizedName = commandName.ToLowerInvariant();
 
         if (!_registeredCommands.TryGetValue(normalizedName, out var commandType))
@@ -43,7 +55,7 @@ public sealed class CommandFactory
 
         try
         {
-            var command = ActivatorUtilities.CreateInstance(_serviceProvider, commandType) as ICommand;
+            var command = ActivatorUtilities.CreateInstance(serviceProvider, commandType) as ICommand;
             return command;
         }
         catch (Exception ex)
