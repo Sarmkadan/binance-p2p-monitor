@@ -11,18 +11,15 @@ public class DatabaseCleanupWorker : BackgroundService
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<DatabaseCleanupWorker> _logger;
     private readonly AppSettings _appSettings;
-    private readonly IDatabaseCleanupService _databaseCleanupService;
 
     public DatabaseCleanupWorker(
         IServiceProvider serviceProvider,
         ILogger<DatabaseCleanupWorker> logger,
-        AppSettings appSettings,
-        IDatabaseCleanupService databaseCleanupService)
+        AppSettings appSettings)
     {
         _serviceProvider = serviceProvider;
         _logger = logger;
         _appSettings = appSettings;
-        _databaseCleanupService = databaseCleanupService ?? throw new ArgumentNullException(nameof(databaseCleanupService));
     }
 
     /// <summary>
@@ -59,17 +56,21 @@ public class DatabaseCleanupWorker : BackgroundService
     {
         _logger.LogInformation("Starting database cleanup. Retention period: {Days} days", _appSettings.HistoryRetentionDays);
 
-        var deletedCount = await _databaseCleanupService.DeleteOldRecordsAsync(_appSettings.HistoryRetentionDays).ConfigureAwait(false);
+        // The cleanup service is scoped; resolve it per run instead of capturing it in this singleton.
+        using var scope = _serviceProvider.CreateScope();
+        var databaseCleanupService = scope.ServiceProvider.GetRequiredService<IDatabaseCleanupService>();
 
-        var remainingCount = await _databaseCleanupService.GetTotalHistoryCountAsync().ConfigureAwait(false);
+        var deletedCount = await databaseCleanupService.DeleteOldRecordsAsync(_appSettings.HistoryRetentionDays).ConfigureAwait(false);
 
-        // Enforce maximum record cap as a secondary safeguard
-        if (remainingCount > _appSettings.MaxHistoryRecords)
+        // Enforce the record cap after the age-based delete; the newest rows are the ones kept
+        var trimmedCount = await databaseCleanupService.TrimToMaxRecordsAsync(_appSettings.MaxHistoryRecords).ConfigureAwait(false);
+        if (trimmedCount > 0)
         {
-            _logger.LogWarning("History record count ({Count}) exceeds MaxHistoryRecords ({Max}). " +
-                "Consider reducing HistoryRetentionDays or increasing MaxHistoryRecords.",
-                remainingCount, _appSettings.MaxHistoryRecords);
+            _logger.LogInformation("Trimmed {TrimmedCount} oldest records to honour MaxHistoryRecords ({Max})",
+                trimmedCount, _appSettings.MaxHistoryRecords);
         }
+
+        var remainingCount = await databaseCleanupService.GetTotalHistoryCountAsync().ConfigureAwait(false);
 
         _logger.LogInformation("Database cleanup completed. Deleted {DeletedCount} records. Current count: {Count}",
             deletedCount, remainingCount);

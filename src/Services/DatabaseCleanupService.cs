@@ -17,6 +17,10 @@ public class DatabaseCleanupService : IDatabaseCleanupService
     private const string DeletedRecordsLogMessage = "Deleted {DeletedCount} records older than {DaysOld} days. Remaining: {RemainingCount}";
     private const string FailedToDeleteOldRecordsMessage = "Failed to delete old records";
     private const string FailedToGetHistoryCountMessage = "Failed to get history count";
+    private const string NegativeMaxRecordsLogMessage = "TrimToMaxRecordsAsync called with negative maxRecords: {MaxRecords}";
+    private const string NonNegativeMaxRecordsErrorMessage = "Max records must be non-negative";
+    private const string TrimmedRecordsLogMessage = "Trimmed {TrimmedCount} oldest records to keep at most {MaxRecords}";
+    private const string FailedToTrimRecordsMessage = "Failed to trim history records";
 
     private readonly IHistoryRepository _historyRepository;
     private readonly ILogger<DatabaseCleanupService> _logger;
@@ -46,14 +50,10 @@ public class DatabaseCleanupService : IDatabaseCleanupService
 
         try
         {
-            // The repository method returns true on success, but we need the count
-            // Since we can't easily get the count from the DELETE operation, we'll query before and after
-            var initialCount = await _historyRepository.GetTotalHistoryCountAsync().ConfigureAwait(false);
-
-            var success = await _historyRepository.DeleteOldRecordsAsync(daysOld).ConfigureAwait(false);
+            // Count comes from the DELETE's affected rows, not a before/after diff (which is wrong under concurrent inserts)
+            var deletedCount = await _historyRepository.DeleteOldRecordsCountAsync(daysOld).ConfigureAwait(false);
 
             var remainingCount = await _historyRepository.GetTotalHistoryCountAsync().ConfigureAwait(false);
-            var deletedCount = (int)(initialCount - remainingCount);
 
             _logger.LogInformation(DeletedRecordsLogMessage,
                 deletedCount, daysOld, remainingCount);
@@ -64,6 +64,36 @@ public class DatabaseCleanupService : IDatabaseCleanupService
         {
             _logger.LogError(ex, FailedToDeleteOldRecordsMessage);
             throw new DataAccessException(FailedToDeleteOldRecordsMessage, ex);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the oldest records beyond the newest <paramref name="maxRecords"/> rows
+    /// </summary>
+    /// <param name="maxRecords">Number of most recent records to keep; must be non-negative</param>
+    /// <returns>Number of records deleted</returns>
+    /// <exception cref="ArgumentException"><paramref name="maxRecords"/> is negative</exception>
+    /// <exception cref="DataAccessException">The trim statement failed</exception>
+    public async Task<int> TrimToMaxRecordsAsync(int maxRecords)
+    {
+        if (maxRecords < 0)
+        {
+            _logger.LogWarning(NegativeMaxRecordsLogMessage, maxRecords);
+            throw new ArgumentException(NonNegativeMaxRecordsErrorMessage, nameof(maxRecords));
+        }
+
+        try
+        {
+            var trimmedCount = await _historyRepository.TrimToMaxRecordsAsync(maxRecords).ConfigureAwait(false);
+
+            _logger.LogInformation(TrimmedRecordsLogMessage, trimmedCount, maxRecords);
+
+            return trimmedCount;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, FailedToTrimRecordsMessage);
+            throw new DataAccessException(FailedToTrimRecordsMessage, ex);
         }
     }
 

@@ -213,6 +213,43 @@ public class HistoryRepository : IHistoryRepository
         }
     }
 
+    public async Task<int> DeleteOldRecordsCountAsync(int daysOld)
+    {
+        if (daysOld < 0) throw new ArgumentException("Days old must be non-negative", nameof(daysOld));
+        try
+        {
+            const string sql = @"
+                DELETE FROM PriceHistory
+                WHERE datetime(RecordedAt) <= datetime('now', '-' || @DaysOld || ' days')";
+
+            return await Task.Run(() =>
+                _context.ExecuteCommand(sql, new Dictionary<string, object> { { "DaysOld", daysOld } }));
+        }
+        catch (Exception ex)
+        {
+            throw new DataAccessException("Failed to delete old history records", ex);
+        }
+    }
+
+    public async Task<int> TrimToMaxRecordsAsync(int maxRecords)
+    {
+        if (maxRecords < 0) throw new ArgumentException("Max records must be non-negative", nameof(maxRecords));
+        try
+        {
+            // OFFSET skips the newest @Max rows; LIMIT -1 means "no limit", so everything older is deleted in one statement.
+            const string sql = @"
+                DELETE FROM PriceHistory
+                WHERE Id IN (SELECT Id FROM PriceHistory ORDER BY RecordedAt DESC, Id DESC LIMIT -1 OFFSET @Max)";
+
+            return await Task.Run(() =>
+                _context.ExecuteCommand(sql, new Dictionary<string, object> { { "Max", maxRecords } }));
+        }
+        catch (Exception ex)
+        {
+            throw new DataAccessException("Failed to trim history records to the maximum count", ex);
+        }
+    }
+
     public async Task<long> GetTotalHistoryCountAsync()
     {
         try

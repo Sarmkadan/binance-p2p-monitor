@@ -15,6 +15,13 @@ public interface IDatabaseCleanupService
     Task<int> DeleteOldRecordsAsync(int daysOld);
 
     /// <summary>
+    /// Deletes the oldest records beyond the newest <paramref name="maxRecords"/> rows
+    /// </summary>
+    /// <param name="maxRecords">Number of most recent records to keep; must be non-negative</param>
+    /// <returns>Number of records deleted</returns>
+    Task<int> TrimToMaxRecordsAsync(int maxRecords);
+
+    /// <summary>
     /// Gets the total number of history records in the database
     /// </summary>
     /// <returns>Total count of history records</returns>

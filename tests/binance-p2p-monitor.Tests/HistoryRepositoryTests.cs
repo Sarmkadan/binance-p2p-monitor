@@ -230,4 +230,79 @@ public class HistoryRepositoryTests : IDisposable
         // Assert
         highestPrice.Should().Be(39.5m);
     }
+
+    /// <summary>
+    /// Confirms that <see cref="HistoryRepository.DeleteOldRecordsCountAsync"/> returns the number of rows the DELETE removed.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> representing the asynchronous test execution.</returns>
+    [Fact]
+    public async Task DeleteOldRecordsCountAsync_ReturnsNumberOfRowsRemoved()
+    {
+        // Arrange
+        await _historyRepository.AddAsync(CreateTestPriceHistory(recordedAt: DateTime.UtcNow.AddDays(-10))).ConfigureAwait(false);
+        await _historyRepository.AddAsync(CreateTestPriceHistory(recordedAt: DateTime.UtcNow.AddDays(-6))).ConfigureAwait(false);
+        await _historyRepository.AddAsync(CreateTestPriceHistory(recordedAt: DateTime.UtcNow.AddDays(-1))).ConfigureAwait(false);
+
+        // Act
+        var removed = await _historyRepository.DeleteOldRecordsCountAsync(daysOld: 3).ConfigureAwait(false);
+
+        // Assert
+        removed.Should().Be(2);
+        var count = await _historyRepository.GetTotalHistoryCountAsync().ConfigureAwait(false);
+        count.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="HistoryRepository.TrimToMaxRecordsAsync"/> removes only the rows beyond the cap and returns that count
+    /// for a cap below, equal to and above the number of rows.
+    /// </summary>
+    /// <param name="maxRecords">The cap passed to the trim.</param>
+    /// <param name="expectedRemoved">The number of rows the trim should remove.</param>
+    /// <returns>A <see cref="Task"/> representing the asynchronous test execution.</returns>
+    [Theory]
+    [InlineData(2, 3)]
+    [InlineData(5, 0)]
+    [InlineData(10, 0)]
+    public async Task TrimToMaxRecordsAsync_RemovesOnlyRowsBeyondCap(int maxRecords, int expectedRemoved)
+    {
+        // Arrange
+        for (var i = 0; i < 5; i++)
+        {
+            await _historyRepository.AddAsync(CreateTestPriceHistory(recordedAt: DateTime.UtcNow.AddMinutes(-i))).ConfigureAwait(false);
+        }
+
+        // Act
+        var removed = await _historyRepository.TrimToMaxRecordsAsync(maxRecords).ConfigureAwait(false);
+
+        // Assert
+        removed.Should().Be(expectedRemoved);
+        var count = await _historyRepository.GetTotalHistoryCountAsync().ConfigureAwait(false);
+        count.Should().Be(5 - expectedRemoved);
+    }
+
+    /// <summary>
+    /// Ensures <see cref="HistoryRepository.TrimToMaxRecordsAsync"/> keeps the most recent rows by <c>RecordedAt</c>, not by insertion order.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> representing the asynchronous test execution.</returns>
+    [Fact]
+    public async Task TrimToMaxRecordsAsync_KeepsNewestRecords()
+    {
+        // Arrange: inserted out of chronological order so Id order differs from RecordedAt order
+        var offsetsHours = new[] { -3, -1, -5, -2, -4 };
+        foreach (var hours in offsetsHours)
+        {
+            await _historyRepository.AddAsync(CreateTestPriceHistory(recordedAt: DateTime.UtcNow.AddHours(hours))).ConfigureAwait(false);
+        }
+
+        // Act
+        var removed = await _historyRepository.TrimToMaxRecordsAsync(2).ConfigureAwait(false);
+
+        // Assert: ids 2 (-1h) and 4 (-2h) are the newest two
+        removed.Should().Be(3);
+        (await _historyRepository.GetByIdAsync(2).ConfigureAwait(false)).Should().NotBeNull();
+        (await _historyRepository.GetByIdAsync(4).ConfigureAwait(false)).Should().NotBeNull();
+        (await _historyRepository.GetByIdAsync(1).ConfigureAwait(false)).Should().BeNull();
+        (await _historyRepository.GetByIdAsync(3).ConfigureAwait(false)).Should().BeNull();
+        (await _historyRepository.GetByIdAsync(5).ConfigureAwait(false)).Should().BeNull();
+    }
 }
