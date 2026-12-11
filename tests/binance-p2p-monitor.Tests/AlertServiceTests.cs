@@ -315,4 +315,164 @@ public class AlertServiceTests
 
         persistedDirections.Should().Equal(AlertDirection.Up, AlertDirection.Unknown, AlertDirection.Up);
     }
+
+    /// <summary>
+    /// Creates an alert service whose Telegram and webhook clients are exposed for assertions.
+    /// </summary>
+    /// <param name="telegramEnabled">Whether Telegram notifications are enabled.</param>
+    /// <param name="webhookEnabled">Whether webhook notifications are enabled.</param>
+    /// <returns>The service and its mocked notification clients.</returns>
+    private (AlertService Service, ITelegramNotificationClient Telegram, IWebhookNotificationClient Webhook) CreateNotifyingService(
+        bool telegramEnabled,
+        bool webhookEnabled = false)
+    {
+        var settings = new AppSettings
+        {
+            MaxAlertsPerUser = 5,
+            AlertCooldownMinutes = 5,
+            PriceChangeHysteresisPercent = 0.5m,
+            SpreadHysteresisPercent = 0.3m,
+            EnableTelegramNotifications = telegramEnabled,
+            TelegramAdminChatId = "12345",
+            EnableWebhookNotifications = webhookEnabled,
+            WebhookUrl = webhookEnabled ? "https://hooks.example.test/alerts" : string.Empty
+        };
+
+        var telegram = Substitute.For<ITelegramNotificationClient>();
+        var webhook = Substitute.For<IWebhookNotificationClient>();
+        var service = new AlertService(_mockAlertRepository, settings, _mockLogger, telegram, webhook);
+        return (service, telegram, webhook);
+    }
+
+    /// <summary>
+    /// Feeds one price to the service with the given alerts returned by the mocked repository and returns the triggered alerts.
+    /// </summary>
+    private async Task<IEnumerable<PriceAlert>> CheckAllAsync(AlertService service, Price price, params PriceAlert[] alerts)
+    {
+        _mockAlertRepository.GetAlertsByAssetAndFiatAsync(price.Asset, price.Fiat)
+            .Returns(Task.FromResult<IEnumerable<PriceAlert>>(alerts.ToList()));
+
+        return await service.CheckTriggersAsync(price);
+    }
+
+    /// <summary>
+    /// Tests that with Telegram enabled, each triggered alert without a loaded owner is sent once to the admin chat,
+    /// and the reason includes the measured value.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_WhenTelegramEnabled_SendsOneAdminNotificationPerTriggeredAlert()
+    {
+        var (service, telegram, _) = CreateNotifyingService(telegramEnabled: true);
+        var first = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+        var second = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 4m);
+        second.Id = 2;
+
+        var triggered = await CheckAllAsync(service, PriceWithBuyChange(6m), first, second);
+
+        triggered.Should().HaveCount(2);
+        await telegram.Received(2).SendPriceAlertAsync(
+            "USDT",
+            "UAH",
+            100m,
+            101m,
+            Arg.Is<string>(reason => reason.Contains("(measured 6.0000%)")));
+    }
+
+    /// <summary>
+    /// Tests that the Telegram alert is sent to the owner's chat when the owner is loaded and accepts notifications.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_WhenOwnerAcceptsNotifications_SendsToOwnerChat()
+    {
+        var (service, telegram, _) = CreateNotifyingService(telegramEnabled: true);
+        var alert = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+        alert.User = new UserProfile { TelegramChatId = 777, ReceiveNotifications = true };
+
+        await CheckAllAsync(service, PriceWithBuyChange(6m), alert);
+
+        await telegram.Received(1).SendMessageAsync(777, Arg.Is<string>(text => text.Contains("(measured 6.0000%)")));
+        await telegram.DidNotReceive().SendPriceAlertAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>());
+    }
+
+    /// <summary>
+    /// Tests that with Telegram disabled, no Telegram message of either kind is sent when an alert fires.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_WhenTelegramDisabled_NeverSendsTelegramMessage()
+    {
+        var (service, telegram, _) = CreateNotifyingService(telegramEnabled: false);
+        var alert = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+
+        var triggered = await CheckAllAsync(service, PriceWithBuyChange(6m), alert);
+
+        triggered.Should().HaveCount(1);
+        await telegram.DidNotReceive().SendPriceAlertAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>());
+        await telegram.DidNotReceive().SendMessageAsync(Arg.Any<long>(), Arg.Any<string>());
+    }
+
+    /// <summary>
+    /// Tests that a muted alert and an alert still in its cooldown period produce no notification and no trigger.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_MutedOrCoolingDownAlerts_SendNoNotification()
+    {
+        var (service, telegram, webhook) = CreateNotifyingService(telegramEnabled: true, webhookEnabled: true);
+        var muted = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+        muted.IsMuted = true;
+        var coolingDown = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+        coolingDown.Id = 2;
+        coolingDown.LastTriggeredAt = DateTime.UtcNow.ToBinary();
+
+        var triggered = await CheckAllAsync(service, PriceWithBuyChange(6m), muted, coolingDown);
+
+        triggered.Should().BeEmpty();
+        await telegram.DidNotReceive().SendPriceAlertAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>());
+        await telegram.DidNotReceive().SendMessageAsync(Arg.Any<long>(), Arg.Any<string>());
+        await webhook.DidNotReceive().SendPriceAlertAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>());
+    }
+
+    /// <summary>
+    /// Tests that when the Telegram client throws, the webhook is still called and every remaining alert is still evaluated.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_WhenTelegramThrows_StillSendsWebhookAndEvaluatesRemainingAlerts()
+    {
+        var (service, telegram, webhook) = CreateNotifyingService(telegramEnabled: true, webhookEnabled: true);
+        telegram.SendPriceAlertAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>())
+            .Returns(Task.FromException<bool>(new InvalidOperationException("telegram unavailable")));
+        var first = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 5m);
+        var second = HysteresisAlert(AlertType.PriceChange, AlertCondition.GreaterThan, 4m);
+        second.Id = 2;
+
+        var triggered = await CheckAllAsync(service, PriceWithBuyChange(6m), first, second);
+
+        triggered.Should().HaveCount(2);
+        await webhook.Received(2).SendPriceAlertAsync(
+            "USDT", "UAH", 100m, 101m, Arg.Any<string>());
+        await _mockAlertRepository.Received(2).UpdateAsync(Arg.Any<PriceAlert>());
+    }
+
+    /// <summary>
+    /// Tests that a price that fails validation yields an empty result without querying alerts or sending notifications.
+    /// </summary>
+    [Fact]
+    public async Task CheckTriggersAsync_InvalidPrice_ReturnsEmptyWithoutNotifying()
+    {
+        var (service, telegram, webhook) = CreateNotifyingService(telegramEnabled: true, webhookEnabled: true);
+        var invalidPrice = new Price { Asset = "USDT", Fiat = "UAH", BuyPrice = 0m, SellPrice = 0m };
+
+        var triggered = await service.CheckTriggersAsync(invalidPrice);
+
+        triggered.Should().BeEmpty();
+        await _mockAlertRepository.DidNotReceive().GetAlertsByAssetAndFiatAsync(Arg.Any<string>(), Arg.Any<string>());
+        await telegram.DidNotReceive().SendPriceAlertAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>());
+        await webhook.DidNotReceive().SendPriceAlertAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<decimal>(), Arg.Any<string>());
+    }
 }

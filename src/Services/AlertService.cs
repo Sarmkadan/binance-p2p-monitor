@@ -1,4 +1,5 @@
 #nullable enable
+using System.Globalization;
 using BinanceP2pMonitor.Configuration;
 using BinanceP2pMonitor.Constants;
 using BinanceP2pMonitor.Exceptions;
@@ -155,16 +156,8 @@ public class AlertService : IAlertService
 
                     _logger.LogInformation("Alert triggered: {AlertDescription}", alert.GetDescription());
 
-                    // Deliver webhook notification when configured
-                    if (_settings.EnableWebhookNotifications && !string.IsNullOrWhiteSpace(_settings.WebhookUrl))
-                    {
-                        await _webhookNotificationClient.SendPriceAlertAsync(
-                            currentPrice.Asset,
-                            currentPrice.Fiat,
-                            currentPrice.BuyPrice,
-                            currentPrice.SellPrice,
-                            alert.GetDescription()).ConfigureAwait(false);
-                    }
+                    var reason = $"{alert.GetDescription()} (measured {changePercent.ToString("F4", CultureInfo.InvariantCulture)}%)";
+                    await DeliverTriggeredAlertAsync(alert, currentPrice, reason).ConfigureAwait(false);
                 }
             }
 
@@ -174,6 +167,82 @@ public class AlertService : IAlertService
         {
             _logger.LogError(ex, "Error checking alert triggers");
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Sends a triggered alert over the Telegram and webhook channels concurrently.
+    /// A failure in one channel is logged and does not affect the other channel or the caller.
+    /// </summary>
+    /// <param name="alert">The alert that fired.</param>
+    /// <param name="price">The price update that caused the alert to fire.</param>
+    /// <param name="reason">The human-readable reason, including the measured value.</param>
+    private async Task DeliverTriggeredAlertAsync(PriceAlert alert, Price price, string reason)
+    {
+        var deliveries = new List<Task>();
+
+        if (_settings.EnableTelegramNotifications)
+            deliveries.Add(SendTelegramAlertSafelyAsync(alert, price, reason));
+
+        if (_settings.EnableWebhookNotifications && !string.IsNullOrWhiteSpace(_settings.WebhookUrl))
+            deliveries.Add(SendWebhookAlertSafelyAsync(alert, price, reason));
+
+        await Task.WhenAll(deliveries).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Sends a triggered alert to the owner's chat when the owner is loaded and accepts notifications;
+    /// otherwise sends it to the admin chat. Exceptions are logged and not rethrown.
+    /// </summary>
+    /// <param name="alert">The alert that fired.</param>
+    /// <param name="price">The price update that caused the alert to fire.</param>
+    /// <param name="reason">The human-readable reason, including the measured value.</param>
+    private async Task SendTelegramAlertSafelyAsync(PriceAlert alert, Price price, string reason)
+    {
+        try
+        {
+            var owner = alert.User;
+            if (owner is not null && owner.ReceiveNotifications)
+            {
+                var text = $"<b>Price Alert</b>\n{TelegramNotificationClient.EscapeHtml(reason)}";
+                await _telegramNotificationClient.SendMessageAsync(owner.TelegramChatId, text).ConfigureAwait(false);
+            }
+            else
+            {
+                await _telegramNotificationClient.SendPriceAlertAsync(
+                    price.Asset,
+                    price.Fiat,
+                    price.BuyPrice,
+                    price.SellPrice,
+                    reason).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Failed to deliver alert {AlertId} via {Channel}: {ExceptionType}", alert.Id, "Telegram", ex.GetType().Name);
+        }
+    }
+
+    /// <summary>
+    /// Sends a triggered alert to the configured webhook. Exceptions are logged and not rethrown.
+    /// </summary>
+    /// <param name="alert">The alert that fired.</param>
+    /// <param name="price">The price update that caused the alert to fire.</param>
+    /// <param name="reason">The human-readable reason, including the measured value.</param>
+    private async Task SendWebhookAlertSafelyAsync(PriceAlert alert, Price price, string reason)
+    {
+        try
+        {
+            await _webhookNotificationClient.SendPriceAlertAsync(
+                price.Asset,
+                price.Fiat,
+                price.BuyPrice,
+                price.SellPrice,
+                reason).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Failed to deliver alert {AlertId} via {Channel}: {ExceptionType}", alert.Id, "Webhook", ex.GetType().Name);
         }
     }
 
